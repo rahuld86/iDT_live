@@ -4,12 +4,14 @@ import { Upload, Plus } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useState } from "react";
 import ImportTreeDialog from "@/components/ImportTreeDialog";
+import LoadingSpinner from "@/components/LoadingSpinner";
 import { apiService } from "@/services/api";
 import { useToast } from "@/hooks/use-toast";
 
 const Dashboard = () => {
   const navigate = useNavigate();
   const [showImportDialog, setShowImportDialog] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
   const { toast } = useToast();
 
   const handleCreateNew = () => {
@@ -22,9 +24,10 @@ const Dashboard = () => {
 
   const handleImportTree = async (file: File | string) => {
     try {
+      setIsLoading(true);
       // Call the API to import the tree
       const response = await apiService.importTree(file);
-      
+
       // Close the dialog
       setShowImportDialog(false);
       
@@ -69,11 +72,15 @@ const Dashboard = () => {
         description: "Failed to import tree. Please check the file and try again.",
         variant: "destructive",
       });
+    } finally {
+      setIsLoading(false);
     }
   };
 
   return (
-    <div className="min-h-[calc(100vh-var(--app-header-height))] bg-gradient-subtle">
+    <>
+      {isLoading && <LoadingSpinner />}
+      <div className="min-h-[calc(100vh-var(--app-header-height))] bg-gradient-subtle">
       {/* Main Content */}
       <main className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
         <div className="text-center mb-12">
@@ -145,6 +152,7 @@ const Dashboard = () => {
         onImport={handleImportTree}
       />
     </div>
+    </>
   );
 };
 

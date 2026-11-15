@@ -29,20 +29,26 @@ const DataTypesDefinition = ({
   const [selectedColumns, setSelectedColumns] = useState<Set<string>>(new Set());
   const [lastSelectedIndex, setLastSelectedIndex] = useState<number>(-1);
 
-  // Helper function to get 2 example values for a column
+  // Helper function to get 2 unique example values for a column
   const getExampleValues = (column: string): string => {
     if (!sampleData || sampleData.length === 0) return "N/A";
 
-    const examples: any[] = [];
-    for (let i = 0; i < Math.min(2, sampleData.length); i++) {
+    const uniqueValues = new Set<string>();
+    let hasValue = false;
+
+    for (let i = 0; i < sampleData.length && uniqueValues.size < 2; i++) {
       const value = sampleData[i][column];
-      if (value !== null && value !== undefined) {
-        examples.push(value);
+      if (value !== null && value !== undefined && value !== '') {
+        uniqueValues.add(String(value));
+        hasValue = true;
       }
     }
 
-    if (examples.length === 0) return "N/A";
-    return examples.map(v => String(v)).join(", ");
+    // If no values found (all missing), return "missing"
+    if (!hasValue) return "missing";
+
+    // Return unique values
+    return Array.from(uniqueValues).join(", ");
   };
 
   // Handle individual checkbox selection

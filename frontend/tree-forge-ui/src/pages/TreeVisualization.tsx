@@ -9,6 +9,7 @@ import DecisionTreeRenderer from "@/components/DecisionTreeRenderer";
 import NodeColorSettings from "@/components/NodeColorSettings";
 import TreeAttributesDialog from "@/components/TreeAttributesDialog";
 import ExportDialog, { ExportMethod } from "@/components/ExportDialog";
+import LoadingSpinner from "@/components/LoadingSpinner";
 import { ColorConfig, TreeAttributes } from "@/types";
 import { apiService } from "@/services/api";
 import { useToast } from "@/hooks/use-toast";
@@ -975,7 +976,9 @@ FROM your_table;
   };
 
   return (
-    <div className="min-h-[calc(100vh-var(--app-header-height))] bg-gradient-subtle flex flex-col">
+    <>
+      {isLoading && <LoadingSpinner />}
+      <div className="min-h-[calc(100vh-var(--app-header-height))] bg-gradient-subtle flex flex-col">
       <AppHeaderActions>
         <div role="toolbar" aria-label="Tree visualization controls" className="flex w-max min-w-full items-center justify-end gap-1 [&>button]:h-8 [&>button]:px-2 [&>button]:text-xs [&>button]:gap-1 [&_svg]:!size-3.5">
           <Button variant="outline" size="sm" aria-label="Zoom out" title="Zoom out" onClick={handleZoomOut}>
@@ -1110,6 +1113,7 @@ FROM your_table;
         />
       )}
     </div>
+    </>
   );
 };
 

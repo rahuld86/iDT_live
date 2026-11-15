@@ -10,6 +10,7 @@ import DataPreview from "@/components/DataPreview";
 import TargetSelection from "@/components/TargetSelection";
 import DataTypesDefinition from "@/components/DataTypesDefinition";
 import TreeAttributes from "@/components/TreeAttributes";
+import LoadingSpinner from "@/components/LoadingSpinner";
 import { CreateTreeStep, UploadMethod, TreeAttributes as TreeAttributesType, DataPreviewData } from "@/types";
 import { apiService } from "@/services/api";
 
@@ -383,9 +384,11 @@ const CreateTree = () => {
   };
 
   return (
-    <div className="min-h-[calc(100vh-var(--app-header-height))] bg-gradient-subtle">
-      {/* Main Content */}
-      <main className={`${currentStep === "preview" ? "max-w-none" : "max-w-4xl"} mx-auto px-4 sm:px-6 lg:px-8 py-12`}>
+    <>
+      {isLoading && <LoadingSpinner />}
+      <div className="min-h-[calc(100vh-var(--app-header-height))] bg-gradient-subtle">
+        {/* Main Content */}
+        <main className={`${currentStep === "preview" ? "max-w-none" : "max-w-4xl"} mx-auto px-4 sm:px-6 lg:px-8 py-12`}>
         {/* Navigation Header */}
         <div className="flex justify-end items-center mb-8">
         </div>
@@ -606,6 +609,7 @@ const CreateTree = () => {
         </div>
       </main>
     </div>
+    </>
   );
 };
 
