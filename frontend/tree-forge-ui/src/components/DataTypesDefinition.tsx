@@ -13,19 +13,37 @@ interface DataTypesDefinitionProps {
   onDataTypeChange: (column: string, type: string) => void;
   onBulkDataTypeChange?: (columns: string[], type: string) => void;
   isLoading?: boolean;
+  sampleData?: Record<string, any>[];
 }
 
-const DataTypesDefinition = ({ 
-  columnNames, 
-  selectedTarget, 
-  dataTypes, 
-  onDataTypeChange, 
+const DataTypesDefinition = ({
+  columnNames,
+  selectedTarget,
+  dataTypes,
+  onDataTypeChange,
   onBulkDataTypeChange,
-  isLoading = false 
+  isLoading = false,
+  sampleData = []
 }: DataTypesDefinitionProps) => {
   const remainingColumns = columnNames.filter(col => col !== selectedTarget);
   const [selectedColumns, setSelectedColumns] = useState<Set<string>>(new Set());
   const [lastSelectedIndex, setLastSelectedIndex] = useState<number>(-1);
+
+  // Helper function to get 2 example values for a column
+  const getExampleValues = (column: string): string => {
+    if (!sampleData || sampleData.length === 0) return "N/A";
+
+    const examples: any[] = [];
+    for (let i = 0; i < Math.min(2, sampleData.length); i++) {
+      const value = sampleData[i][column];
+      if (value !== null && value !== undefined) {
+        examples.push(value);
+      }
+    }
+
+    if (examples.length === 0) return "N/A";
+    return examples.map(v => String(v)).join(", ");
+  };
 
   // Handle individual checkbox selection
   const handleColumnSelect = (column: string, checked: boolean) => {
@@ -80,11 +98,11 @@ const DataTypesDefinition = ({
   const someSelected = selectedColumns.size > 0 && selectedColumns.size < remainingColumns.length;
 
   return (
-    <Card className="shadow-card border-0">
+    <Card className="shadow-card border-0 max-w-5xl mx-auto">
       <CardHeader>
         <CardTitle>Define Data Types</CardTitle>
         <CardDescription>
-          Specify the data type for each variable to build an optimal decision tree. 
+          Specify the data type for each variable to build an optimal decision tree.
           Hold Shift to select a range of variables.
         </CardDescription>
       </CardHeader>
@@ -145,6 +163,7 @@ const DataTypesDefinition = ({
             remainingColumns.map((column) => (
               <div key={column} className="flex items-center gap-3 p-2 border border-border rounded">
                 <Skeleton className="w-4 h-4" />
+                <Skeleton className="w-40 h-4" />
                 <Skeleton className="flex-1 h-4" />
                 <Skeleton className="w-32 h-8" />
               </div>
@@ -153,9 +172,10 @@ const DataTypesDefinition = ({
             // Show actual form
             remainingColumns.map((column, index) => {
               const isSelected = selectedColumns.has(column);
+              const exampleValues = getExampleValues(column);
               return (
-                <div 
-                  key={column} 
+                <div
+                  key={column}
                   className={`flex items-center gap-3 p-2 border rounded transition-colors cursor-pointer ${
                     isSelected ? 'bg-primary/5 border-primary/20' : 'border-border hover:bg-muted/30'
                   }`}
@@ -172,15 +192,19 @@ const DataTypesDefinition = ({
                     readOnly
                     className="pointer-events-none"
                   />
-                  <Label 
-                    htmlFor={`type-${column}`} 
-                    className="flex-1 font-medium cursor-pointer text-sm pointer-events-none"
+                  <Label
+                    htmlFor={`type-${column}`}
+                    className="w-40 font-medium cursor-pointer text-sm pointer-events-none truncate"
+                    title={column}
                   >
                     {column}
                   </Label>
+                  <div className="flex-1 text-sm text-muted-foreground pointer-events-none truncate" title={exampleValues}>
+                    {exampleValues}
+                  </div>
                   <div onClick={(e) => e.stopPropagation()}>
-                    <Select 
-                      value={dataTypes[column] || "categorical"} 
+                    <Select
+                      value={dataTypes[column] || "categorical"}
                       onValueChange={(value) => onDataTypeChange(column, value)}
                     >
                       <SelectTrigger className="w-32 h-8 text-xs">

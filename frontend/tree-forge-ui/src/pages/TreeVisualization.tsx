@@ -575,24 +575,43 @@ FROM your_table;
     // Check if we have imported data from navigation state
     const importedData = location.state?.importedData;
     const isImported = location.state?.isImported;
-    
+
     if (isImported && importedData) {
       // Use imported data directly
       setNodeMaster(importedData);
       setIsLoading(false);
-      
+
       // Expand all nodes by default to show the complete tree
       const allNodeNumbers = importedData.map((node: NodeMasterData) => node.node_number);
       setExpandedNodes(new Set(allNodeNumbers));
-      
+
     } else {
       // Fetch tree data from API as usual
       fetchTreeData();
     }
-    
+
     // Always fetch regression flag
     fetchRegressionFlag();
   }, [toast, location.state]);
+
+  // Update color config based on regression flag
+  useEffect(() => {
+    if (regressionFlag === 1) {
+      // Regression: use gradient mode with red color
+      setColorConfig({
+        mode: 'gradient',
+        color1: '#ef4444',
+        color2: '#ffffff'
+      });
+    } else {
+      // Classification: use split mode (default)
+      setColorConfig({
+        mode: 'split',
+        color1: '#ef4444',
+        color2: '#ffffff'
+      });
+    }
+  }, [regressionFlag]);
 
   const handleZoomIn = () => setZoom(prev => Math.min(prev + 0.2, 2));
   const handleZoomOut = () => setZoom(prev => Math.max(prev - 0.2, 0.5));

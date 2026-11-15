@@ -543,6 +543,7 @@ const CreateTree = () => {
                 onDataTypeChange={handleDataTypeChange}
                 onBulkDataTypeChange={handleBulkDataTypeChange}
                 isLoading={isLoadingDataTypes}
+                sampleData={uploadedData.sampleData}
               />
             ) : (
               <Card className="shadow-card border-0">
