@@ -1,358 +1,682 @@
-# EC2 deployment guide
+# Bosco: step-by-step EC2 deployment guide
 
-This is the canonical runbook for this repository. The deployment scripts support
-Ubuntu on EC2, including Ubuntu 26.04 with system Python 3.14. Use Python **3.12**
-for the application; the pinned dependencies also support 3.10-3.12. Do not
-replace Ubuntu's system Python or loosen dependency pins to fix an installation.
+This guide takes Bosco from nothing to a running, HTTPS-ready web app on one
+Ubuntu EC2 instance. It covers the AWS console, SSH from Windows, Redis, the
+Python backend, the React frontend, nginx, systemd and TLS, plus updates and
+operations.
 
-## 1. Instance and system packages
+This is the only deployment document in the repo. It agrees with the repo's
+own scripts (`backend/deploy.sh`, `start.sh`, `setup_user_password.sh`,
+`systemd.service.example`, `nginx.conf.example`). Run every command as the
+`ubuntu` user, and use `sudo` only where the command shows it.
 
-Use an x86_64 Ubuntu LTS instance with enough RAM for your datasets, workers, and
-DataFrame caches, plus space for uploaded CSVs and Parquet files. Size from actual
-workloads; a per-worker cache budget is not the application's total RAM usage.
+---
 
-Allow SSH (22) from your administrator IP, and HTTP/HTTPS (80/443) as appropriate.
-Keep 5000 and 6379 closed externally. Gunicorn and Redis listen on localhost.
+## 0. Architecture (what you are building)
+
+```text
+Browser ──HTTP(S)──> nginx :80/:443   (only public ports, besides SSH)
+                       ├── /        → /var/www/decision-tree   (static Vite build of the React app)
+                       └── /api/*   → 127.0.0.1:5000           (Gunicorn → Flask app: backend/wsgi.py)
+                                          ├── Redis 127.0.0.1:6379   session metadata + tree JSON (TTL 24h)
+                                          ├── backend/df_store/      Parquet DataFrames per user session
+                                          ├── backend/uploads/       raw uploaded CSVs
+                                          └── S3 (optional)          import/export via IAM role
+```
+
+Key facts:
+
+| Item | Value |
+| --- | --- |
+| Backend | Flask 3 + Flask-JWT-Extended, pandas/numpy/pyarrow, run by Gunicorn (sync workers, default 4, timeout 300 s) |
+| Python | **3.10 to 3.12 only** (NumPy 1.26.4 pin). Ubuntu 24.04 ships 3.12. |
+| Frontend | React 18 + Vite 5 + Tailwind/shadcn, in `frontend/tree-forge-ui`. Calls the relative `/api`, so it needs no CORS when nginx serves both. |
+| Auth | Users live in `backend/.env` → `AUTH_USERS='user:scrypt-hash ...'`. JWT expiry 24 h. One workspace per user (`session_id = "user:<username>"`), so two people sharing one login share, and overwrite, one workspace. **Logging out deletes the workspace.** |
+| Session state | Redis holds `session:<id>` keys (with TTL) and a `session_index` ZSET. Heavy DataFrames go to Parquet on local disk. A per-worker LRU cache (`DF_CACHE_MAX_BYTES`) sits in front. An APScheduler job in each worker sweeps orphaned Parquet files every `SESSION_CLEANUP_INTERVAL`. |
+| Service name | `decision-tree-api` (systemd) |
+| Paths assumed | Linux user `ubuntu`, checkout at `/home/ubuntu/project_iDT_2` |
+
+---
+
+## 1. Launch the EC2 instance (AWS console)
+
+1. **Region:** choose the region closest to the users (`.env` defaults `AWS_REGION=ap-south-1`).
+2. **EC2 → Launch instance**
+   - **Name:** `bosco-prod`
+   - **AMI:** *Ubuntu Server 24.04 LTS (HVM), SSD*, **64-bit (x86)**. 24.04 is recommended because its system Python 3.12 satisfies the pins, so you do not need `uv`.
+   - **Instance type:** size it for memory, because pandas plus the per-worker cache are memory-bound.
+     | Use | Type | `.env` suggestion |
+     | --- | --- | --- |
+     | Trial / small CSVs | `t3.medium` (2 vCPU, 4 GiB) | `WEB_CONCURRENCY=2`, `DF_CACHE_MAX_BYTES=536870912` (512 MiB) |
+     | **Typical (recommended)** | `t3.large` / `m6i.large` (2 vCPU, 8 GiB) | `WEB_CONCURRENCY=3`, `DF_CACHE_MAX_BYTES=1073741824` (1 GiB) |
+     | Larger datasets / more users | `m6i.xlarge` / `r6i.large` (16 GiB) | `WEB_CONCURRENCY=4`, default 2 GiB |
+
+     Rule of thumb: `WEB_CONCURRENCY × DF_CACHE_MAX_BYTES` + roughly 1 GiB per worker for pandas work + 1 GiB for the OS/Redis must fit in RAM.
+   - **Key pair:** *Create new key pair* → name `bosco-key`, type **ED25519** (or RSA), format **.pem**. The browser downloads `bosco-key.pem` once. Store it safely (for example `C:\Users\<you>\.ssh\bosco-key.pem`).
+   - **Network settings → Edit:**
+     - VPC/subnet: default public subnet. **Auto-assign public IP: Enable.**
+     - Create security group `bosco-sg` with inbound rules:
+       | Type | Port | Source |
+       | --- | --- | --- |
+       | SSH | 22 | **My IP** (never 0.0.0.0/0) |
+       | HTTP | 80 | 0.0.0.0/0 (and ::/0) |
+       | HTTPS | 443 | 0.0.0.0/0 (and ::/0) |
+     - **Do NOT** open 5000 (Gunicorn) or 6379 (Redis).
+   - **Storage:** change the default **8 GiB to 30 GiB or more** of **gp3**. With 8 GiB, installation fails with `No space left on device`. Set *Delete on termination* as you prefer. Add space for the data: Parquet copies of every active user's dataset live here.
+   - **Advanced details:**
+     - **IAM instance profile:** attach a role only if you use S3 import/export (see step 13).
+     - **Metadata version: `V2 only (token required)`**, **Metadata response hop limit: 1**. This matters: `/api/upload` can fetch an arbitrary user-supplied URL server-side, and IMDSv2 stops that from reading the instance's credentials at `169.254.169.254`.
+3. **Launch**, then wait for *Instance state = Running* and *Status checks = 2/2*.
+4. **Elastic IP (recommended):** EC2 → Elastic IPs → *Allocate* → *Associate* with `bosco-prod`. Without it the public IP changes on every stop/start. Use this IP below as `YOUR_EC2_IP`.
+5. **(Optional) DNS:** create an `A` record such as `bosco.example.com → YOUR_EC2_IP` at your DNS provider or Route 53. You need it for HTTPS in step 12.
+
+---
+
+## 2. SSH into the instance (from Windows)
+
+### 2.1 Put the key in `.ssh` and lock it down (PowerShell)
+
+The browser saved the key in `Downloads`. Move it into your `.ssh` folder and
+remove every permission except your own read access, because OpenSSH refuses
+keys that other users can read. Replace `bosco-key.pem` with your key pair's
+file name, which is the name chosen at launch:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.ssh" | Out-Null
+Move-Item "$env:USERPROFILE\Downloads\bosco-key.pem" "$env:USERPROFILE\.ssh\bosco-key.pem"
+$key = "$env:USERPROFILE\.ssh\bosco-key.pem"
+Test-Path $key                                  # must print True
+icacls $key /inheritance:r
+icacls $key /grant:r "$($env:USERNAME):(R)"
+```
+
+Both `icacls` lines must report `Successfully processed 1 files`.
+
+### 2.2 Connect
+
+```powershell
+ssh -i "$env:USERPROFILE\.ssh\bosco-key.pem" ubuntu@YOUR_EC2_IP
+```
+
+`YOUR_EC2_IP` must be the **Public IPv4 address** (or Elastic IP) from the
+instance's *Details* tab. Never use the *Private IPv4 address*: `172.31.x.x`
+and other `10.x`/`172.16–31.x`/`192.168.x` addresses only work inside AWS,
+and SSH to them from your PC just times out.
+
+Type `yes` at the host fingerprint prompt the first time. The login user for Ubuntu AMIs is **`ubuntu`**.
+
+### 2.3 (Optional) SSH shortcut
+
+Add this to `C:\Users\<you>\.ssh\config`:
+
+```text
+Host bosco
+    HostName YOUR_EC2_IP
+    User ubuntu
+    IdentityFile ~/.ssh/bosco-key.pem
+    ServerAliveInterval 60
+```
+
+Then `ssh bosco` connects, and `scp file bosco:~/` copies files.
+
+**If SSH fails:** a timeout means the security-group port 22 source is not your current IP, or the instance has no public IP. `Permission denied (publickey)` means the wrong key, a user other than `ubuntu`, or a key file with loose permissions. Alternative: EC2 console → *Connect* → *EC2 Instance Connect*.
+
+---
+
+## 3. Base OS preparation (on the instance)
+
+**First check the disk size.** AWS proposes an 8 GiB root volume by default,
+which is too small: the OS, packages, swap, Node, `node_modules`, the Python
+venv and user data together need more.
 
 ```bash
-sudo apt update
-sudo apt install -y ca-certificates curl git nginx redis-server
+df -h /        # "Size" must be ~29G or more (step 1 asked for 30 GiB)
+```
+
+If it shows about 8G, grow it **before continuing**. The instance can keep running:
+EC2 → instance → *Storage* tab → volume ID → *Actions → Modify volume* →
+size `30`, type `gp3` → *Modify*. Wait for the volume to show *optimizing*
+or *completed*, then:
+
+```bash
+lsblk                              # find the root disk/partition (usually nvme0n1 / nvme0n1p1)
+sudo growpart /dev/nvme0n1 1
+sudo resize2fs /dev/nvme0n1p1
+df -h /                            # now ~29G
+```
+
+Then update the OS and install the packages. `APT` below runs apt
+non-interactively, so Ubuntu 24.04's "restart services?" and config-file
+dialogs can't stall the session:
+
+```bash
+APT="sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+$APT update
+$APT upgrade
+sudo timedatectl set-timezone Asia/Kolkata        # or your zone
+
+# Core packages (python3-venv is REQUIRED: without it `python3 -m venv` fails on Ubuntu)
+$APT install ca-certificates curl git rsync nginx redis-server \
+             python3 python3-venv unzip
+
+python3 --version          # expect Python 3.12.x on Ubuntu 24.04
+```
+
+**Swap (strongly recommended on ≤ 8 GiB RAM):** it stops `npm run build` or a large pandas job from being OOM-killed. The swap file uses 4 GiB of **disk**, so only create it after the disk check above shows about 29G.
+
+```bash
+# Safe to re-run: does nothing if the swap file already exists
+if [ ! -f /swapfile ]; then
+  sudo fallocate -l 4G /swapfile
+  sudo chmod 600 /swapfile
+  sudo mkswap /swapfile
+fi
+sudo swapon --show | grep -q /swapfile || sudo swapon /swapfile
+grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+echo 'vm.swappiness=10' | sudo tee /etc/sysctl.d/99-swappiness.conf
+sudo sysctl --system >/dev/null
+free -h                            # "Swap:" row shows 4.0Gi
+```
+
+Reboot if the upgrade installed a new kernel (`sudo reboot`, then SSH back in).
+
+---
+
+## 4. Redis (session cache)
+
+Redis was installed in step 3. Configure it for a local-only, memory-bounded session store.
+
+### 4.1 Configure
+
+Copy and paste this whole block. It keeps a backup of the shipped file and
+appends Bosco's settings once. Redis uses the **last** occurrence of a
+directive, so these override the defaults earlier in the file, and nothing
+needs editing by hand:
+
+```bash
+sudo cp -n /etc/redis/redis.conf /etc/redis/redis.conf.orig
+sudo grep -q '^# --- bosco ---' /etc/redis/redis.conf || sudo tee -a /etc/redis/redis.conf >/dev/null <<'EOF'
+
+# --- bosco ---
+# Localhost only (same as Ubuntu's default, stated explicitly)
+bind 127.0.0.1 -::1
+protected-mode yes
+port 6379
+# Memory bound. Session JSON is small; 256mb is plenty for many users.
+maxmemory 256mb
+# Evict only keys WITH a TTL (session:* keys). This preserves the
+# session_index ZSET, which has no TTL and drives the cleanup sweep.
+maxmemory-policy volatile-lru
+# Persistence: keep sessions across restarts (REQUIRED, see below)
+appendonly yes
+appendfsync everysec
+EOF
+```
+
+**Why persistence is required:** every `SESSION_CLEANUP_INTERVAL` the backend
+deletes every Parquet file in `df_store/` whose `session:*` key is missing
+from Redis. If Redis restarts without persistence, all users' uploaded data
+is deleted at the next sweep. For the same reason, keep `maxmemory` well
+above real usage: an evicted session also loses its data.
+
+Optional password: add `requirepass <long-random-string>` at the end of
+`/etc/redis/redis.conf` (`sudo nano /etc/redis/redis.conf`) and put the
+same value in `backend/.env` as `REDIS_PASSWORD='<same>'`. On a single host
+bound to localhost the password is optional.
+
+Kernel setting that Redis warns about:
+
+```bash
+echo 'vm.overcommit_memory = 1' | sudo tee /etc/sysctl.d/99-redis.conf
+sudo sysctl --system
+```
+
+### 4.2 Start and verify
+
+```bash
 sudo systemctl enable --now redis-server
-redis-cli ping
-# Expected: PONG
+sudo systemctl restart redis-server
+redis-cli ping                          # → PONG   (add -a '<password>' if you set one)
+redis-cli config get maxmemory-policy   # → volatile-lru
+redis-cli config get appendonly         # → yes
+sudo ss -ltnp | grep 6379               # must show 127.0.0.1 / ::1 only, never 0.0.0.0
 ```
 
-Check Redis's bind/protected-mode settings in /etc/redis/redis.conf before use.
-If Redis requires a password, set the same single-quoted REDIS_PASSWORD in .env.
+> Later, to scale out: the backend reads `REDIS_HOST/PORT/DB/PASSWORD` from
+> `.env`, so moving to ElastiCache is a config change only. The DataFrame store
+> is still local disk, though, so multiple app instances are **not** supported
+> yet (`DF_STORE_BACKEND=s3` is not implemented).
 
-Install Python 3.12 alongside the system Python with uv, as the normal ubuntu
-user. The installer and managed Python distributions come from Astral.
+---
+
+## 5. Node.js (to build the frontend)
+
+Install Node 22 LTS from NodeSource (Node 24 LTS also works):
 
 ```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-"$HOME/.local/bin/uv" python install 3.12
+curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/nodesource_setup.sh
+less /tmp/nodesource_setup.sh            # optional review; press q to exit
+sudo bash /tmp/nodesource_setup.sh
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs
+node --version && npm --version
 ```
 
-Reference: [uv Python installation](https://docs.astral.sh/uv/guides/install-python/).
+> Alternative: build the frontend on your PC (`npm ci && npm run build`) and
+> copy `dist/` up with `scp -r dist bosco:~/dist`. Then you can skip Node on
+> the server, but it is simpler to build on the server.
 
-For frontend builds, install a supported Node.js LTS release (for example Node 22)
-using the official Node.js installation instructions. Then verify:
+---
+
+## 6. Get the code onto the instance
+
+The repo is `https://github.com/rahuld86/iDT_live.git` (branch `main`).
+
+### 6.1 If the repo is private: use a read-only deploy key
 
 ```bash
-node --version
-npm --version
+ssh-keygen -t ed25519 -C "bosco-ec2-deploy" -f ~/.ssh/github_deploy -N ""
+cat ~/.ssh/github_deploy.pub
 ```
 
-Do not reuse the old Node 18 instructions; Node 18 is end-of-life.
-See the [Node.js release schedule](https://github.com/nodejs/Release).
+On GitHub, go to repo → *Settings → Deploy keys → Add deploy key*, paste the public key, and leave *Allow write access* **unchecked**. Then:
 
-## 2. Copy the repository and deploy the backend
+```bash
+cat >> ~/.ssh/config <<'EOF'
+Host github.com
+    IdentityFile ~/.ssh/github_deploy
+    IdentitiesOnly yes
+EOF
+chmod 600 ~/.ssh/config
+ssh -T git@github.com                     # "Hi ...! You've successfully authenticated"
+```
 
-The examples assume /home/ubuntu/project_iDT_2 contains backend/, frontend/, and
-specs/. Adjust the paths if your clone includes an extra parent directory.
+### 6.2 Clone
 
 ```bash
 cd ~
-git clone <YOUR_REPOSITORY_URL> project_iDT_2
-cd ~/project_iDT_2/backend
-chmod +x deploy.sh start.sh stop.sh setup_user_password.sh
-./deploy.sh
+git clone git@github.com:rahuld86/iDT_live.git project_iDT_2        # private (deploy key)
+# or: git clone https://github.com/rahuld86/iDT_live.git project_iDT_2   # public
+cd ~/project_iDT_2
+git log -1 --oneline
+
+# Layout sanity check: all four must succeed silently
+test -f backend/app.py && test -f backend/deploy.sh && \
+test -f frontend/tree-forge-ui/package.json && test -f backend/systemd.service.example && echo OK
 ```
 
-Run deploy.sh as ubuntu, not root. It works from any current directory. It:
+---
 
-- Reuses a supported existing venv without replacing it.
-- Prefers python3.12, accepts a compatible python3, or uses uv to create Python 3.12.
-- Accepts an explicit interpreter with PYTHON_BIN=/path/to/python3.12 ./deploy.sh.
-- Installs the pinned dependencies, requires wheels for pandas/numpy/pyarrow, and
-  runs pip check.
-- Creates runtime directories and seeds .env only if absent.
-- Preserves existing credentials and never starts, stops, or disables services.
+## 7. Backend: install, configure, create users
 
-### Recover from a Python 3.14 virtual environment
+### 7.1 Install dependencies
 
-The pandas metadata error in this session contained Python 3.14 and a compiler
-killed while building pandas. NumPy 1.26.4 supports Python 3.9-3.12; it is not a
-Python 3.14 dependency set. More RAM or installing pkg-config alone is not the fix.
-See [NumPy's release notes](https://numpy.org/doc/1.26/release/1.26.4-notes.html).
-
-Stop the running application before replacing its environment:
-
-```bash
-sudo systemctl stop decision-tree-api  # if installed
-# For a manual ./start.sh process, press Ctrl+C in that terminal.
-cd ~/project_iDT_2/backend
-deactivate 2>/dev/null || true
-mv venv "venv-backup-$(date +%Y%m%d%H%M%S)"
-./deploy.sh
-venv/bin/python --version
-# Python 3.12.x on the uv path
-```
-
-The old directory is a backup, not an environment to run in place after moving.
-Do not delete .env, uploads/, df_store/, or Redis state when recreating venv.
-
-## 3. Configure .env and authentication
-
-deploy.sh creates backend/.env from backend/env.example only when it is missing.
-Never overwrite an existing server's .env with the template during updates.
-The template intentionally contains no working user or JWT secret.
+Run this as `ubuntu`, **never with sudo**:
 
 ```bash
 cd ~/project_iDT_2/backend
-nano .env
-./setup_user_password.sh idfcuser
+./deploy.sh
 ```
 
-The helper prompts for a password and confirmation using hidden input, writes a
-scrypt hash in single quotes, generates a random JWT secret if missing/invalid,
-and preserves other users and settings. It never prints passwords, hashes, or
-secrets. A valid existing JWT secret is preserved.
+If this prints `Permission denied`, the checkout predates the commit that marks the scripts executable: run `git pull` (or `bash deploy.sh` once).
 
-Configure these values:
+`deploy.sh` creates `venv/` with Python 3.12, installs the pinned
+`requirements.txt` (binary wheels only for pandas/numpy/pyarrow), runs
+`pip check`, creates `uploads/ df_store/ run/`, and copies `env.example` →
+`.env` only when `.env` does not already exist.
 
-```env
-# Exactly the frontend address users open, including scheme and nonstandard port.
-CORS_ORIGINS='http://YOUR_PUBLIC_IP'
-# Or: CORS_ORIGINS='https://yourdomain.com'
-# Or: CORS_ORIGINS='http://YOUR_PUBLIC_IP,https://yourdomain.com'
+Expected tail: `No broken requirements found` and `Created .env ...`.
 
-JWT_ACCESS_TOKEN_EXPIRES=86400  # 24-hour login tokens
+### 7.2 Create the login user(s) and the JWT secret
+
+```bash
+./setup_user_password.sh idfcuser           # prompts for the password twice
+./setup_user_password.sh anotheruser        # optional additional users
+# ./setup_user_password.sh idfcuser --reset # change an existing password
+```
+
+This writes `JWT_SECRET_KEY` (random, at least 32 characters) and a scrypt hash into `AUTH_USERS` in `.env`.
+
+### 7.3 Edit `.env`
+
+```bash
+nano ~/project_iDT_2/backend/.env
+```
+
+Review and set at least these. The file is **sourced by Bash**, so single-quote any value that contains `$`, spaces or shell characters, and don't use `export`:
+
+```dotenv
+FLASK_ENV=production
+FLASK_DEBUG=False
+
+# The public origin the browser uses (no trailing slash, no /api)
+CORS_ORIGINS='http://YOUR_EC2_IP'            # later: 'https://bosco.example.com'
+
 PORT=5000
-WEB_CONCURRENCY=4
+WEB_CONCURRENCY=3                            # see sizing table in step 1
 GUNICORN_TIMEOUT=300
+
 REDIS_HOST=127.0.0.1
 REDIS_PORT=6379
 REDIS_DB=0
+# REDIS_PASSWORD='...'                       # only if you set requirepass in step 4
+
 SESSION_TTL_SECONDS=86400
 SESSION_CLEANUP_INTERVAL=3600
-DF_STORE_BACKEND=disk
+
+DF_STORE_BACKEND=disk                        # 's3' is NOT implemented
 DF_STORE_DIR='./df_store'
-DF_CACHE_MAX_BYTES=2147483648
-AWS_REGION=ap-south-1  # use your bucket's actual region
+DF_CACHE_MAX_BYTES=1073741824                # PER WORKER
+
+AWS_REGION=ap-south-1                        # region of your S3 bucket, if used
+# Leave AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY commented: use the IAM role
 ```
 
-The helper supplies JWT_SECRET_KEY and AUTH_USERS; do not paste placeholders.
-The stored format is AUTH_USERS='user1:scrypt:...$salt$hash user2:scrypt:...$salt$hash'
-on one line. Use the actual password at login, not its stored hash.
-
-.env is trusted Bash-compatible configuration, loaded by start.sh. Single-quote
-values containing dollar signs, spaces, or shell metacharacters. Inline comments
-are supported. Do not use export $(cat .env ... | xargs), double-quote hashes, or
-install untrusted .env files. Keep .env private (chmod 600); it is Git-ignored.
-The helper changes .env to mode 600; start the service as the same owning user.
-
-CORS_ORIGINS is the frontend origin, not /api or the backend's internal address.
-Do not add a trailing slash or spaces after commas. '*' permits all origins;
-restrict it for production. With nginx serving the frontend and /api together,
-normal requests are same-origin and do not need CORS permission.
-
-A 2 GiB cache times four workers is up to 8 GiB for caches alone, plus data loading,
-training, Python, Redis, and OS overhead. Reduce workers/cache budgets on small
-instances. GUNICORN_TIMEOUT must cover the synchronous upload/training workload;
-nginx's proxy timeout does not override Gunicorn's timeout.
-
-### Add or reset users
+Leave `JWT_SECRET_KEY` and `AUTH_USERS` as the helper wrote them. Then:
 
 ```bash
-./setup_user_password.sh seconduser
-./setup_user_password.sh idfcuser --reset
-sudo systemctl restart decision-tree-api
+chmod 600 ~/project_iDT_2/backend/.env
 ```
 
-Adding an existing user fails unless --reset is supplied. Other users are retained.
-Usernames support letters, digits, underscores, dots, @ and hyphens. Passwords are
-never passed on the command line. Each distinct username maps to one workspace;
-sessions for the same username share that workspace. A password reset does not
-revoke previously issued stateless JWTs; token expiry still applies.
-
-## 4. Optional S3 access
-
-Local CSV uploads and login do not need AWS credentials. For S3 reads and writes
-from EC2, attach an IAM role granting s3:GetObject and s3:PutObject on the required
-bucket/prefix. Being in the same AWS account is not sufficient permission.
-
-In EC2: Instances -> select instance -> Actions -> Security -> Modify IAM role.
-Create a role trusted by EC2 through IAM first if needed.
-
-Remove AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY from .env when using the role,
-including the template's old placeholder values. Boto3 obtains rotating role
-credentials automatically when no other credentials override them. Check for old
-credentials in the service environment or the ubuntu user's ~/.aws/credentials if
-the wrong identity is used. Keep AWS_REGION set to the bucket's region.
-
-SSE-KMS objects may also require kms:Decrypt for reads and kms:GenerateDataKey for
-writes, with permission in the KMS key policy. See [backend/S3_SETUP.md](backend/S3_SETUP.md).
-Do not enable DF_STORE_BACKEND=s3: the heavy DataFrame storage backend currently
-implements disk only. S3 file import/export is a separate, implemented feature.
-
-## 5. Manual startup and health check
+### 7.4 Prove the backend in the foreground
 
 ```bash
 cd ~/project_iDT_2/backend
 ./start.sh
 ```
 
-Gunicorn runs in the foreground: the terminal staying occupied after "Listening"
-and "Booting worker" is expected. Use a second SSH session:
+Wait for `Listening at: http://127.0.0.1:5000` and `Booting worker` lines.
+`start.sh` refuses to start, with a clear message, if the venv, `.env`, the JWT
+secret or `AUTH_USERS` is missing or invalid.
+
+In a **second SSH session**:
 
 ```bash
 curl -i http://127.0.0.1:5000/api/health
-# Expected: HTTP 200 and {"message":"Decision Tree API is running","status":"healthy"}
+# HTTP/1.1 200 ... {"message":"Decision Tree API is running","status":"healthy"}
+
+# Optional: real login test (replace the password)
+curl -s -X POST http://127.0.0.1:5000/api/login \
+     -H 'Content-Type: application/json' \
+     -d '{"username":"idfcuser","password":"YOUR_PASSWORD"}' | head -c 200; echo
 ```
 
-This only confirms the health route responds; upload a CSV and build a tree to
-exercise authentication, Redis and dataset storage. Press Ctrl+C in the first
-terminal before starting systemd. Do not run manual and systemd instances together.
+Then go back to the first session and press **Ctrl+C** to stop it. Never run the
+manual server and the systemd service at the same time.
 
-start.sh loads .env before Gunicorn config, invokes venv/bin/python explicitly,
-binds localhost, and records its master PID in backend/run/gunicorn.pid.
+---
 
-## 6. Install the systemd service
+## 8. Backend as a systemd service
 
 ```bash
 sudo cp ~/project_iDT_2/backend/systemd.service.example /etc/systemd/system/decision-tree-api.service
 sudo nano /etc/systemd/system/decision-tree-api.service
-# Confirm User, WorkingDirectory and ExecStart paths match this installation.
-sudo systemd-analyze verify /etc/systemd/system/decision-tree-api.service
-sudo systemctl daemon-reload
-sudo systemctl enable decision-tree-api
-sudo systemctl restart decision-tree-api
-sudo systemctl status decision-tree-api --no-pager -l
-curl -i http://127.0.0.1:5000/api/health
 ```
 
-The template starts /bin/bash .../start.sh. Do not add EnvironmentFile=.env:
-start.sh owns loading/quoting consistently, including inline comments. Do not add
-ExecStartPre calls to stop.sh, port-killing commands, or Bash parameter defaults
-such as ${PORT:-5000} directly to ExecStart. systemd does not run those as a shell.
+Check these lines (they are already correct for the default paths):
 
-Expected status: active (running), with a successful health check. A brief start
-is normal; activating (auto-restart) with Result: exit-code means a failure loop.
-Check:
+```ini
+After=network-online.target redis-server.service
+User=ubuntu
+WorkingDirectory=/home/ubuntu/project_iDT_2/backend
+ExecStart=/bin/bash /home/ubuntu/project_iDT_2/backend/start.sh
+Restart=on-failure
+```
+
+Don't add `EnvironmentFile=`, because `start.sh` loads `.env` itself.
 
 ```bash
-sudo journalctl -u decision-tree-api -n 60 --no-pager
+sudo systemd-analyze verify /etc/systemd/system/decision-tree-api.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now decision-tree-api
+sleep 5
+sudo systemctl status decision-tree-api --no-pager -l
+sudo ss -ltnp | grep ':5000'                     # 127.0.0.1:5000 gunicorn
+curl -i http://127.0.0.1:5000/api/health         # 200
 ```
 
-Review logs locally before sharing: the existing application can log data or hash
-fragments. No systemd pre-start command should stop/disable the service itself.
+If the health check fails: `sudo journalctl -u decision-tree-api -n 100 --no-pager -l`.
 
-## 7. Build the frontend and configure nginx
+---
+
+## 9. Frontend: build and publish the static files
 
 ```bash
 cd ~/project_iDT_2/frontend/tree-forge-ui
-npm ci
-VITE_API_BASE_URL=/api npm run build
-test -f dist/index.html
+npm ci                     # uses package-lock.json
+npm run build              # outputs dist/
+test -s dist/index.html && echo BUILD_OK
 ```
 
-Serve built assets from /var/www so nginx does not need access to your private
-home directory. Repeat the copy whenever rebuilding the frontend:
+Do **not** set `VITE_API_BASE_URL` for this layout. The app defaults to `/api` on the same origin.
+
+Publish to nginx's web root:
 
 ```bash
 sudo mkdir -p /var/www/decision-tree
-sudo cp -a ~/project_iDT_2/frontend/tree-forge-ui/dist/. /var/www/decision-tree/
+sudo rsync -a --delete dist/ /var/www/decision-tree/
+sudo chown -R root:root /var/www/decision-tree
 sudo find /var/www/decision-tree -type d -exec chmod 755 {} +
 sudo find /var/www/decision-tree -type f -exec chmod 644 {} +
-sudo cp ~/project_iDT_2/backend/nginx.conf.example /etc/nginx/sites-available/decision-tree
-sudo nano /etc/nginx/sites-available/decision-tree
-# Confirm root /var/www/decision-tree; and proxy_pass http://127.0.0.1:5000;
-sudo ln -sfn /etc/nginx/sites-available/decision-tree /etc/nginx/sites-enabled/decision-tree
-sudo rm -f /etc/nginx/sites-enabled/default
-sudo nginx -t
-sudo systemctl enable --now nginx
-sudo systemctl reload nginx
 ```
 
-The nginx template does not impose a request-body size cap and uses 300-second
-proxy timeouts. Adjust `GUNICORN_TIMEOUT` if exceptionally large imports need
-more processing time.
-Do not expose Gunicorn's port through the EC2 security group.
+(`rsync --delete` removes stale hashed assets from earlier builds.)
+
+---
+
+## 10. nginx (reverse proxy and static hosting)
 
 ```bash
-curl -i http://127.0.0.1/api/health
-curl -I http://127.0.0.1/
+sudo cp ~/project_iDT_2/backend/nginx.conf.example /etc/nginx/sites-available/decision-tree
+sudo nano /etc/nginx/sites-available/decision-tree
 ```
 
-Open http://YOUR_PUBLIC_IP, log in, upload CSV, set target/types, and build a tree.
-For HTTPS with a domain pointing at the instance:
+- `server_name _;` works for IP-only access. Set it to `bosco.example.com` once you have DNS.
+- `root /var/www/decision-tree;` and `proxy_pass http://127.0.0.1:5000;` (no trailing slash, so the `/api` prefix is kept, which Flask expects).
+- The template already sets 300 s proxy timeouts (they match `GUNICORN_TIMEOUT`) and `client_max_body_size 0` (no upload cap).
+
+Enable it, and **remove Ubuntu's default site**. Both sites declare
+`listen 80 default_server`, so `nginx -t` fails if both are enabled:
+
+```bash
+sudo ln -sfn /etc/nginx/sites-available/decision-tree /etc/nginx/sites-enabled/decision-tree
+sudo rm -f /etc/nginx/sites-enabled/default          # it's only a symlink; the original stays in sites-available
+sudo nginx -t                                        # must say "test is successful"
+sudo systemctl enable nginx
+sudo systemctl restart nginx                         # restart (not reload): works even if nginx isn't running yet
+
+curl -I http://127.0.0.1/                 # 200, text/html
+curl -i http://127.0.0.1/api/health       # 200 JSON through the proxy
+```
+
+Now open **`http://YOUR_EC2_IP/`** in a browser and log in.
+
+---
+
+## 11. Smoke test (do this after every deploy)
+
+1. `http://YOUR_EC2_IP/` loads (no blank page; DevTools → Network shows no 404 assets).
+2. Log in with the user from step 7.2.
+3. Upload a small CSV (the repo has `diabetes.csv` and `housing.csv`), pick a target and data types, then build a tree.
+4. Split/expand a node, then export or download the tree.
+5. Close the tab and reopen the site **without logging out**: the tree should still be there, because the workspace persists in Redis plus `df_store` for `SESSION_TTL_SECONDS` of inactivity.
+6. On the server, `redis-cli --scan --pattern 'session:*'` lists your session, `ls ~/project_iDT_2/backend/df_store` shows a folder for it, and `sudo journalctl -u decision-tree-api -n 50` shows no tracebacks.
+7. Click **Log out**: the `session:user:<name>` key and its `df_store` folder are deleted. That is expected behaviour.
+
+---
+
+## 12. HTTPS with Let's Encrypt (needs a domain name)
+
+Requirements: the DNS `A` record points at the Elastic IP, port 80 and 443 are open, and `server_name bosco.example.com;` is set in the nginx site.
 
 ```bash
 sudo apt install -y certbot python3-certbot-nginx
-sudo certbot --nginx -d yourdomain.com
-# Change CORS_ORIGINS in .env to https://yourdomain.com, then:
-sudo systemctl restart decision-tree-api
+sudo certbot --nginx -d bosco.example.com --redirect -m you@example.com --agree-tos
+sudo certbot renew --dry-run          # auto-renew timer is installed by the package
 ```
 
-## 8. Operations and updates
+Then update `.env`:
+
+```dotenv
+CORS_ORIGINS='https://bosco.example.com'
+```
+
+(CORS only matters if a frontend on a *different* origin calls this API, for
+example the Render-hosted UI at `https://idt-ui.onrender.com`. List extra
+origins comma-separated, with no spaces. That frontend must be built with
+`VITE_API_BASE_URL=https://bosco.example.com/api`.)
 
 ```bash
-sudo systemctl status decision-tree-api --no-pager -l
-sudo journalctl -u decision-tree-api -f
 sudo systemctl restart decision-tree-api
-sudo systemctl stop decision-tree-api
 ```
 
-stop.sh stops the systemd service without disabling boot startup. For manual
-processes it uses this checkout's PID file and verifies the process before TERM.
-It never kills all Gunicorn processes or every process using port 5000. Legacy
-manual runs without a PID file should be stopped with Ctrl+C in their terminal.
+Optional: once HTTPS works, add
+`add_header Strict-Transport-Security "max-age=31536000" always;` to the 443
+server block.
 
-For an update:
+---
+
+## 13. Optional: S3 import/export
+
+1. IAM → Roles → *Create role* → trusted entity **EC2** → attach an inline policy that is scoped to your bucket/prefix:
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       { "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"],
+         "Resource": "arn:aws:s3:::YOUR_BUCKET/bosco/*" },
+       { "Effect": "Allow", "Action": "s3:ListBucket",
+         "Resource": "arn:aws:s3:::YOUR_BUCKET",
+         "Condition": { "StringLike": { "s3:prefix": "bosco/*" } } }
+     ]
+   }
+   ```
+   Add `kms:Decrypt`/`kms:GenerateDataKey` if the bucket uses SSE-KMS.
+2. EC2 → instance → *Actions → Security → Modify IAM role* → attach it.
+3. In `.env`, set `AWS_REGION` to the bucket's region, keep the `AWS_ACCESS_KEY_ID/SECRET` lines **commented** (boto3 then uses the role), and restart the service.
+4. Test from the instance: `aws s3 ls s3://YOUR_BUCKET/bosco/` (install with `sudo snap install aws-cli --classic`).
+
+---
+
+## 14. Updating to a new version
+
+Never edit tracked files on the server. Make changes on your PC, push them,
+and pull on the server. If `git status --short` shows changes, keep them before
+pulling (never `git reset --hard`):
 
 ```bash
 cd ~/project_iDT_2
-git pull
-sudo systemctl stop decision-tree-api
-cd backend
-./deploy.sh
-# Do not replace .env or rerun user setup unless changing credentials.
-# If this update changes the service template, install it again and daemon-reload.
-sudo systemctl restart decision-tree-api
-curl -i http://127.0.0.1:5000/api/health
+git status --short
+# Only if it printed anything:
+git diff > ~/server-local-changes-$(date +%F-%H%M).patch
+git stash push -u -m "server changes $(date +%F-%H%M)"
 ```
 
-Rebuild/copy the frontend separately if its code changed. Restarting workers clears
-in-process caches, not the metadata in Redis or Parquet files on disk (subject to
-session expiry). One workspace exists per username. The frontend currently clears
-local credentials on logout; backend /api/logout performs the explicit workspace
-purge. Do not assume the browser logout button has deleted the stored workspace.
-
-Monitor EBS space, Redis memory, worker RAM, request duration and disk permissions.
-The cleanup scheduler removes orphaned Parquet datasets after session expiry;
-raw uploaded CSVs under uploads/ have a separate lifetime and need operational
-retention management. Keep backups of settings and required source datasets.
-
-## Troubleshooting
-
-| Symptom | Action |
-| --- | --- |
-| pandas metadata-generation-failed / Python 3.14 / compiler killed | Recreate venv with Python 3.12; use the recovery steps above. |
-| export: '#' or '24h': not a valid identifier | Install the updated start.sh; it sources .env without xargs. |
-| Listening / Booting worker and no shell prompt | Normal foreground operation; use another SSH session for curl. |
-| activating (auto-restart), exit-code | Read journalctl; install the corrected service template and daemon-reload. |
-| Address already in use | Stop the manual instance or existing service; inspect sudo ss -ltnp. Do not kill arbitrary listeners. |
-| Wrong username/password | Use scripts/check_login.py below; reset the intended user and restart. |
-| Redis 503 | Check redis-server, REDIS_HOST/PORT/PASSWORD and redis-cli ping. |
-| Session data expired (400) | Upload the dataset again; check TTL and df_store availability. |
-| Oversized upload (413) | Check for a size cap imposed by the hosting platform or another proxy. |
-| Worker timeout | Tune GUNICORN_TIMEOUT and proxy timeouts to measured workload. |
-| nginx 500 / permission denied | Serve assets from /var/www; check root and nginx error log. |
-| S3 access denied | Check role, bucket/prefix policy, region, KMS and overriding static credentials. |
-
-Safe login diagnostic (prompts normally; prints no token or hash):
+Then update:
 
 ```bash
-cd ~/project_iDT_2/backend
-venv/bin/python scripts/check_login.py
+cd ~/project_iDT_2
+cp -p backend/.env ~/env-backup-$(date +%F-%H%M).bak
+git rev-parse --short HEAD > ~/last-good-commit.txt
+git pull --ff-only origin main
+git diff --stat "$(cat ~/last-good-commit.txt)" HEAD   # shows which parts changed (empty = nothing new)
 ```
 
-- Password matches .env: False / API 401: wrong username/password, unsupported or
-  damaged hash. Reset via ./setup_user_password.sh USER --reset.
-- True / API 401: service environment differs; check quoting, the script path,
-  old EnvironmentFile settings, then restart.
-- True / API 200: direct backend login works; check the browser's API URL and nginx.
-- A connection error or 5xx needs service/configuration diagnosis.
+If anything under `backend/` changed:
 
-Never paste passwords, JWT secrets, access keys, tokens or stored hashes into chat.
+```bash
+cd ~/project_iDT_2/backend && ./deploy.sh && sudo systemctl restart decision-tree-api
+sleep 5 && curl -fsS http://127.0.0.1:5000/api/health && echo
+```
+
+If anything under `frontend/` changed:
+
+```bash
+cd ~/project_iDT_2/frontend/tree-forge-ui && npm ci && npm run build && test -s dist/index.html \
+  && sudo rsync -a --delete dist/ /var/www/decision-tree/ && echo FRONTEND_DEPLOYED
+```
+
+nginx serves the new static files immediately, with no reload needed. Only after
+changing the nginx *config* run `sudo nginx -t && sudo systemctl reload nginx`.
+
+Then rerun the smoke test (step 11).
+
+**Rollback:** `git checkout $(cat ~/last-good-commit.txt)`, then rerun the backend and frontend commands above. The checkout stays pinned to that commit, so later pulls do nothing. When a fix has been pushed, return with `git checkout main && git pull --ff-only origin main`, then redeploy.
+
+`deploy.sh` keeps `.env`, `uploads/` and `df_store/`. Restarting the service clears only the in-process caches. Redis sessions and Parquet files survive.
+
+### 14.1 Recreating the Python virtual environment
+
+Do this only if `deploy.sh` or `start.sh` reports an unsupported Python (for
+example a venv built with Python 3.13/3.14) or the venv is broken. It does not
+touch `.env` or user data:
+
+```bash
+sudo systemctl stop decision-tree-api
+cd ~/project_iDT_2/backend
+mv venv "venv-backup-$(date +%Y%m%d%H%M%S)"
+./deploy.sh                                  # builds a fresh venv with Python 3.12
+venv/bin/python --version                    # must be 3.10–3.12
+sudo systemctl start decision-tree-api
+curl -fsS http://127.0.0.1:5000/api/health && echo
+```
+
+If the instance has no Python 3.10–3.12 at all (not the case on Ubuntu 24.04),
+install `uv` with `curl -LsSf https://astral.sh/uv/install.sh | sh` and rerun
+`./deploy.sh`. It then creates a Python 3.12 venv through `uv`.
+
+---
+
+## 15. Operations cheat sheet
+
+```bash
+# Status / logs
+sudo systemctl status decision-tree-api nginx redis-server --no-pager
+sudo journalctl -u decision-tree-api -f            # live backend logs
+sudo tail -f /var/log/nginx/access.log /var/log/nginx/error.log
+
+# Restart
+sudo systemctl restart decision-tree-api
+sudo systemctl reload nginx
+
+# Redis
+redis-cli ping
+redis-cli info memory | grep used_memory_human
+redis-cli zcard session_index                      # tracked sessions
+
+# Disk / memory
+df -h /; du -sh ~/project_iDT_2/backend/{df_store,uploads}; free -h
+```
+
+**Housekeeping:**
+
+- **`backend/uploads/` grows forever, and that is deliberate for now.** The scheduler cleans only `df_store`. Do **not** add a blanket cleanup job: an exported tree JSON records the server path of its uploaded CSV (`uploads/<uuid>_<name>.csv`), and **Import tree** reads that file again. Deleting an upload breaks re-importing every tree built from it. Watch the folder with `du -sh ~/project_iDT_2/backend/uploads`, size the EBS volume for it, and grow the volume if needed (EC2 → Volumes → *Modify*, then `sudo growpart /dev/nvme0n1 1 && sudo resize2fs /dev/nvme0n1p1`). Trees whose data comes from `s3://` paths do not depend on this folder.
+- **Backups:** turn on EBS snapshots (EC2 → Lifecycle Manager → daily policy for the volume). They cover `uploads/`, `df_store/` and the Redis data in `/var/lib/redis`. Keep a copy of `backend/.env` somewhere safe outside the instance.
+- **OS patches:** `sudo apt update && sudo apt -y upgrade` monthly. Ubuntu's `unattended-upgrades` handles security fixes by default.
+- **Monitoring:** CloudWatch alarm on `StatusCheckFailed` and on CPU; consider the CloudWatch agent for memory/disk.
+- **Logs** go to the journal. Cap their size with `sudo journalctl --vacuum-size=500M`, or set `SystemMaxUse=500M` in `/etc/systemd/journald.conf`.
+
+---
+
+## 16. Quick troubleshooting
+
+| Symptom | Likely cause → fix |
+| --- | --- |
+| `No space left on device` (apt, npm, pip) | Root volume is still 8 GiB. Free space (`sudo swapoff /swapfile && sudo rm /swapfile; sudo apt clean`), repair dpkg (`sudo dpkg --configure -a && sudo apt -f install -y`), grow the volume (step 3), recreate swap. |
+| `ssh: connect ... timed out` | SG port 22 not allowing your current IP, or the public IP changed (use an Elastic IP). |
+| `deploy.sh`: `ensurepip is not available` / venv fails | `sudo apt install python3-venv` (step 3). |
+| Service restart loop, `Configure JWT_SECRET_KEY` / `AUTH_USERS` | Rerun `./setup_user_password.sh <user>`; check single quotes in `.env`. Run `./start.sh` by hand to see the exact message. |
+| `Unsupported venv Python` | Step 14.1. |
+| `Address already in use` on 5000 | A manual `./start.sh` is still running: `sudo ss -ltnp \| grep 5000`, stop that process (Ctrl+C in its session). Don't kill unknown processes. |
+| Login returns 401 | Wrong password, or the service started before the user was added: `sudo systemctl restart decision-tree-api`. Reset with `./setup_user_password.sh <user> --reset`. |
+| `git pull` refuses: local changes would be overwritten | Save them with the patch + stash commands in step 14, then pull. |
+| S3 `AccessDenied` | Role not attached, policy prefix or region wrong, or static AWS keys in `.env` overriding the role. |
+| `nginx -t`: duplicate default server | `sudo rm /etc/nginx/sites-enabled/default`. |
+| 502 Bad Gateway | Gunicorn not running: `journalctl -u decision-tree-api`, `curl 127.0.0.1:5000/api/health`. |
+| 504 / request dies on big trees | Raise `GUNICORN_TIMEOUT` **and** the nginx `proxy_read_timeout` together. |
+| API returns 503 | Redis unreachable: `redis-cli ping`, check `REDIS_*` in `.env`. |
+| "Session data expired, please re-upload" | Parquet file removed (TTL sweep) or `df_store` not writable. Re-upload. |
+| Workers killed / `MemoryError` | Lower `WEB_CONCURRENCY` / `DF_CACHE_MAX_BYTES`, add swap, or move to a larger instance. |
+| Blank page | Wrong nginx `root`, or `dist/` not copied. Check `/var/log/nginx/error.log`. |
+| `npm ci` / `npm run build` killed | Out of memory: add swap (step 3). |
+
+Never paste `.env`, passwords, JWT secrets, password hashes or AWS keys into chat or tickets.
