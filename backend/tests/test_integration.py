@@ -224,9 +224,9 @@ def test_externalized_build_equals_legacy_flow(tmp_path, csv_content):
 def _bob_csv(n_per_class=25):
     rows = ["height,weight,label"]
     for i in range(n_per_class):
-        rows.append(f"{150 + (i % 6)},{50 + (i % 4)},Low")
+        rows.append(f"{150 + (i % 6)},{50 + (i % 4)},{10 + (i % 7)}")
     for i in range(n_per_class):
-        rows.append(f"{185 + (i % 6)},{95 + (i % 4)},High")
+        rows.append(f"{185 + (i % 6)},{95 + (i % 4)},{90 + (i % 7)}")
     return "\n".join(rows) + "\n"
 
 

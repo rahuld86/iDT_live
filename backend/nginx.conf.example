@@ -33,7 +33,7 @@ server {
     }
 
     # 0 disables nginx's request-body size check.
-    client_max_body_size 0;
+    client_max_body_size 1024m;  # keep in step with MAX_UPLOAD_MB in .env
     
     # Security headers
     add_header X-Frame-Options "SAMEORIGIN" always;

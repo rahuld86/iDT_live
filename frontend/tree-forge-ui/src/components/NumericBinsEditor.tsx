@@ -155,7 +155,6 @@ const NumericBinsEditor: React.FC<NumericBinsEditorProps> = ({
     if (branchError) return;
     setIsApplying(true);
     try {
-      await apiService.delSubTree(nodeNumber);
       const response = await apiService.addNode(nodeNumber, variableName, splitsForApi(bins, missing));
       if (!response.success) throw new Error(response.message || 'Failed to apply the split.');
       toast({ title: 'Success', description: successMessage });

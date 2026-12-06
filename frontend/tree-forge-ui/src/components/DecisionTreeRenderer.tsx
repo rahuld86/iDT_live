@@ -8,6 +8,7 @@ import EditSplitDialog from './EditSplitDialog';
 import AddLabelDialog from './AddLabelDialog';
 import { apiService, errorMessage } from '@/services/api';
 import { useToast } from '@/hooks/use-toast';
+import { ToastAction } from '@/components/ui/toast';
 import { formatContinuousBound, formatContinuousRange, formatEventRate, indexChildren, truncateText } from '@/lib/tree-utils';
 
 // Node card footprint and spacing. The tidy-tree layout guarantees at least
@@ -79,8 +80,12 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
     nodeNumber: null
   });
 
-  // Copy/paste state
-  const [copiedNodeNumber, setCopiedNodeNumber] = useState<number | null>(null);
+  // Copy/paste state. The copied node is remembered by its branch (its position
+  // in the tree), because node numbers are reused after deletes.
+  const [copiedBranch, setCopiedBranch] = useState<string | null>(null);
+  const copiedNode = copiedBranch === null ? undefined
+    : nodeMaster.find(node => String(node.branch) === copiedBranch);
+  const copiedNodeNumber = copiedNode ? copiedNode.node_number : null;
 
   // Force split dialog state
   const [forceSplitDialog, setForceSplitDialog] = useState<{
@@ -180,162 +185,123 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
     onTreeRefresh();
   };
 
-  const handleForceSplit = async (selectedVariable: string) => {
-    if (!forceSplitDialog.nodeNumber) {
-      console.error('No node number available for force split');
-      return;
-    }
+  // Tree as it was when a split dialog opened, for Undo after the split is applied.
+  const [dialogSnapshot, setDialogSnapshot] = useState<NodeMasterData[] | null>(null);
 
+  const handleForceSplit = async (_selectedVariable: string) => {
+    const nodeNumber = forceSplitDialog.nodeNumber;
+    handleForceSplitDialogClose();
+    if (dialogSnapshot) offerUndo(dialogSnapshot, `Node ${nodeNumber} split`);
+    onTreeRefresh();
+  };
+
+  const handleEditSplit = async (_selectedVariable: string) => {
+    const nodeNumber = editSplitDialog.nodeNumber;
+    handleEditSplitDialogClose();
+    if (dialogSnapshot) offerUndo(dialogSnapshot, `Split of node ${nodeNumber} updated`);
+    onTreeRefresh();
+  };
+
+  const hasChildren = (nodeNumber: number) => nodeMaster.some(node => node.parent_node === nodeNumber);
+
+  /** Toast with a one-step Undo that puts ``snapshot`` back. */
+  function offerUndo(snapshot: NodeMasterData[], done: string) {
+    toast({
+      title: done,
+      action: (
+        <ToastAction altText="Undo" onClick={async () => {
+          try {
+            await apiService.restoreTree(snapshot);
+          } catch (error) {
+            reportError('Undo failed', error);
+          } finally {
+            onTreeRefresh?.();
+          }
+        }}>Undo</ToastAction>
+      ),
+    });
+  }
+
+  /** Run a tree-changing action and offer a one-step Undo afterwards. */
+  const runWithUndo = async (title: string, done: string, action: () => Promise<unknown>) => {
+    const snapshot = nodeMaster.map(node => ({ ...node }));
     try {
-      
-      // Close the dialog
-      handleForceSplitDialogClose();
-      
-      // Refresh the tree after force split
-      onTreeRefresh();
-      
+      await action();
+      offerUndo(snapshot, done);
     } catch (error) {
-      console.error('Error during force split:', error);
+      reportError(title, error);
+    } finally {
+      onTreeRefresh?.();
     }
   };
 
-  const handleEditSplit = async (selectedVariable: string) => {
-    if (!editSplitDialog.nodeNumber) {
-      console.error('No node number available for edit split');
-      return;
-    }
-
-    try {
-      
-      // Close the dialog
-      handleEditSplitDialogClose();
-      
-      // Refresh the tree after edit split
-      onTreeRefresh();
-      
-    } catch (error) {
-      console.error('Error during edit split:', error);
-    }
-  };
+  const confirmReplace = (nodeNumber: number, what: string) =>
+    !hasChildren(nodeNumber) || window.confirm(
+      `Node ${nodeNumber} already has a subtree. ${what} will replace it. Continue?\n(You can undo this once.)`);
 
   const handleContextMenuAction = async (action: string) => {
-    
-    if (!contextMenu.nodeNumber) {
-      console.error('No node number available for action');
-      return;
-    }
+    const nodeNumber = contextMenu.nodeNumber;
+    if (!nodeNumber) return;
 
-    // Handle different actions here
     switch (action) {
       case 'auto-train':
-        try {
-          
-          // First call delSubTree
-          const delResponse = await apiService.delSubTree(contextMenu.nodeNumber);
-          
-          // Then call autoTrainSubTree
-          const trainResponse = await apiService.autoTrainSubTree(contextMenu.nodeNumber);
-          
-        } catch (error) {
-          reportError('Auto train failed', error);
-        } finally {
-          // Always refresh the tree data to show the new structure
-          if (onTreeRefresh) {
-            onTreeRefresh();
-          }
-        }
+        if (!confirmReplace(nodeNumber, 'Auto train')) return;
+        // The server replaces the subtree in the same request, so a failure leaves it intact.
+        await runWithUndo('Auto train failed', `Node ${nodeNumber} trained`,
+          () => apiService.autoTrainSubTree(nodeNumber));
         break;
       case 'find-split':
-        try {
-          
-          // Call findSplit API
-          const findSplitResponse = await apiService.findSplit(contextMenu.nodeNumber);
-          
-        } catch (error) {
-          reportError('Find split failed', error);
-        } finally {
-          // Always refresh the tree data to show the updated structure
-          if (onTreeRefresh) {
-            onTreeRefresh();
-          }
-        }
+        if (!confirmReplace(nodeNumber, 'Find split')) return;
+        await runWithUndo('Find split failed', `Node ${nodeNumber} split`,
+          () => apiService.findSplit(nodeNumber, hasChildren(nodeNumber)));
         break;
       case 'force-split':
-        // Open force split dialog
-        setForceSplitDialog({
-          isOpen: true,
-          nodeNumber: contextMenu.nodeNumber
-        });
+        if (!confirmReplace(nodeNumber, 'Force split')) return;
+        setDialogSnapshot(nodeMaster.map(node => ({ ...node })));
+        setForceSplitDialog({ isOpen: true, nodeNumber });
         break;
-      case 'edit-split':
-        // Get the variable name from the child nodes (the actual variable being split on)
-        const childNodes = nodeMaster.filter(node => node.parent_node === contextMenu.nodeNumber);
+      case 'edit-split': {
+        const childNodes = nodeMaster.filter(node => node.parent_node === nodeNumber);
         if (childNodes.length > 0 && childNodes[0].variable) {
-          // Open edit split dialog with the child node's variable name
-          setEditSplitDialog({
-            isOpen: true,
-            nodeNumber: contextMenu.nodeNumber,
-            variableName: childNodes[0].variable
-          });
+          setDialogSnapshot(nodeMaster.map(node => ({ ...node })));
+          setEditSplitDialog({ isOpen: true, nodeNumber, variableName: childNodes[0].variable });
         } else {
-          console.error('No child nodes or variable found for node', contextMenu.nodeNumber);
+          toast({ title: 'Nothing to edit', description: `Node ${nodeNumber} is not split.`, variant: 'destructive' });
         }
         break;
-      case 'add-label':
-        // Find the node data to get existing label
-        const nodeData = nodeMaster.find(node => node.node_number === contextMenu.nodeNumber);
-        // Open add label dialog
-        setAddLabelDialog({
-          isOpen: true,
-          nodeNumber: contextMenu.nodeNumber,
-          existingLabel: nodeData?.node_label || null
-        });
+      }
+      case 'add-label': {
+        const nodeData = nodeMaster.find(node => node.node_number === nodeNumber);
+        setAddLabelDialog({ isOpen: true, nodeNumber, existingLabel: nodeData?.node_label || null });
         break;
+      }
       case 'delete-subtree':
-        try {
-          
-          // Call delSubTree API
-          const delResponse = await apiService.delSubTree(contextMenu.nodeNumber);
-          
-        } catch (error) {
-          reportError('Delete subtree failed', error);
-        } finally {
-          // Always refresh the tree data to show the updated structure
-          if (onTreeRefresh) {
-            onTreeRefresh();
-          }
-        }
+        if (!window.confirm(`Delete everything below node ${nodeNumber}?\n(You can undo this once.)`)) return;
+        await runWithUndo('Delete subtree failed', `Subtree of node ${nodeNumber} deleted`,
+          () => apiService.delSubTree(nodeNumber));
         break;
-      case 'copy-subtree':
-        try {
-          setCopiedNodeNumber(contextMenu.nodeNumber);
-        } catch (error) {
-          console.error('Error during copy sub tree:', error);
+      case 'copy-subtree': {
+        const node = nodeMaster.find(n => n.node_number === nodeNumber);
+        if (!node || !hasChildren(nodeNumber)) {
+          toast({ title: 'Nothing to copy', description: `Node ${nodeNumber} has no subtree.`, variant: 'destructive' });
+          return;
         }
+        setCopiedBranch(String(node.branch));
+        toast({ title: 'Subtree copied', description: `Right-click another node and choose Paste to apply node ${nodeNumber}'s splits there.` });
         break;
-      case 'paste-subtree':
-        try {
-          if (!copiedNodeNumber) {
-            console.error('No node copied. Please copy a node first.');
-            return;
-          }
-          
-          
-          // First call delSubTree to clear the target node's existing subtree
-          const delResponse = await apiService.delSubTree(contextMenu.nodeNumber);
-          
-          // Then call copyNode API to paste the copied subtree
-          const copyNodeResponse = await apiService.copyNode(copiedNodeNumber, contextMenu.nodeNumber);
-          
-        } catch (error) {
-          reportError('Paste subtree failed', error);
-        } finally {
-          // Always refresh the tree data to show the updated structure
-          if (onTreeRefresh) {
-            onTreeRefresh();
-          }
+      }
+      case 'paste-subtree': {
+        if (!copiedNodeNumber) {
+          setCopiedBranch(null);
+          toast({ title: 'Nothing to paste', description: 'The copied node no longer exists. Copy it again.', variant: 'destructive' });
+          return;
         }
+        if (!confirmReplace(nodeNumber, 'Pasting')) return;
+        // One request: the server captures the copied subtree before replacing the target's.
+        await runWithUndo('Paste subtree failed', `Subtree pasted onto node ${nodeNumber}`,
+          () => apiService.copyNode(copiedNodeNumber, nodeNumber));
         break;
+      }
       default:
     }
   };

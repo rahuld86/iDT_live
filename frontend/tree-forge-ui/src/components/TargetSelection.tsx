@@ -2,6 +2,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useState, useEffect } from "react";
+import { apiService, errorMessage, type TargetInfo } from "@/services/api";
 
 interface TargetSelectionProps {
   columnNames: string[];
@@ -9,51 +10,57 @@ interface TargetSelectionProps {
   onTargetChange: (value: string) => void;
   selectedRegressionFlag: number;
   onRegressionFlagChange: (value: number) => void;
-  sampleData: Record<string, any>[];
+  /** Classification: the target value counted as the event (1). */
+  eventValue?: string | null;
+  onEventValueChange?: (value: string | null) => void;
+  sampleData?: Record<string, any>[];
 }
 
-const TargetSelection = ({ 
-  columnNames, 
-  selectedTarget, 
-  onTargetChange, 
-  selectedRegressionFlag, 
-  onRegressionFlagChange, 
-  sampleData 
+/** Target variable, problem type and (for classification) which value is the event.
+ *  The suggestion is based on every row of the file (server-side), not the preview. */
+const TargetSelection = ({
+  columnNames,
+  selectedTarget,
+  onTargetChange,
+  selectedRegressionFlag,
+  onRegressionFlagChange,
+  eventValue = null,
+  onEventValueChange,
 }: TargetSelectionProps) => {
-  const [autoDetectedType, setAutoDetectedType] = useState<number | null>(null);
+  const [info, setInfo] = useState<TargetInfo | null>(null);
+  const [infoError, setInfoError] = useState<string | null>(null);
 
-  // Function to analyze target variable values and determine if it's binary classification or regression
-  const analyzeTargetValues = (targetColumn: string) => {
-    if (!targetColumn || !sampleData || sampleData.length === 0) return null;
-
-    const values = sampleData.map(row => row[targetColumn]).filter(val => val !== null && val !== undefined);
-    const uniqueValues = [...new Set(values)];
-    
-    // Check if values are only 0, 1, and possibly missing/null
-    const numericValues = uniqueValues.filter(val => {
-      const num = Number(val);
-      return !isNaN(num) && (num === 0 || num === 1);
-    });
-    
-    // If all unique values are 0, 1, or missing, it's binary classification
-    if (numericValues.length === uniqueValues.length && uniqueValues.length <= 2) {
-      return 0; // Binary classification
-    }
-    
-    // Otherwise, it's regression
-    return 1; // Regression
-  };
-
-  // Auto-detect regression flag when target changes
   useEffect(() => {
-    if (selectedTarget) {
-      const detectedType = analyzeTargetValues(selectedTarget);
-      setAutoDetectedType(detectedType);
-      if (detectedType !== null) {
-        onRegressionFlagChange(detectedType);
-      }
-    }
-  }, [selectedTarget, sampleData, onRegressionFlagChange]);
+    if (!selectedTarget) return;
+    let cancelled = false;
+    setInfo(null);
+    setInfoError(null);
+    apiService.targetInfo(selectedTarget)
+      .then(result => {
+        if (cancelled) return;
+        setInfo(result);
+        if (result.suggested_type !== null) onRegressionFlagChange(result.suggested_type);
+        onEventValueChange?.(result.suggested_type === 0 ? result.suggested_event : null);
+      })
+      .catch(error => { if (!cancelled) setInfoError(errorMessage(error, 'Could not analyse this column.')); });
+    return () => { cancelled = true; };
+  }, [selectedTarget]);
+
+  const binary = info?.distinct_count === 2;
+  const classificationProblem = selectedRegressionFlag === 0 && info !== null && !binary
+    ? `A binary classification target needs exactly 2 distinct values; this column has ${info.distinct_count}.`
+    : null;
+  const regressionProblem = selectedRegressionFlag === 1 && info !== null && !info.is_numeric
+    ? 'Regression needs a numeric target; this column contains text.'
+    : null;
+
+  const describe = (): string | null => {
+    if (!info) return null;
+    const missing = info.missing_count ? ` ${info.missing_count} row(s) have no value and will be left out.` : '';
+    if (info.suggested_type === 0) return `Suggested: Binary classification (2 values: ${info.values.join(', ')}).${missing}`;
+    if (info.suggested_type === 1) return `Suggested: Regression (${info.distinct_count} distinct numeric values).${missing}`;
+    return `This column has ${info.distinct_count} distinct text values, so it is not a binary or numeric target.${missing}`;
+  };
 
   return (
     <Card className="shadow-card border-0">
@@ -93,8 +100,8 @@ const TargetSelection = ({
               <Label htmlFor="regression-type" className="text-sm font-medium">
                 Problem Type
               </Label>
-              <Select 
-                value={selectedRegressionFlag.toString()} 
+              <Select
+                value={selectedRegressionFlag.toString()}
                 onValueChange={(value) => onRegressionFlagChange(Number(value))}
               >
                 <SelectTrigger className="w-full">
@@ -105,13 +112,29 @@ const TargetSelection = ({
                   <SelectItem value="1">Regression</SelectItem>
                 </SelectContent>
               </Select>
-              {autoDetectedType !== null && (
-                <p className="text-sm text-muted-foreground">
-                  {autoDetectedType === 0 
-                    ? "Auto-detected: Binary classification (values are 0/1)" 
-                    : "Auto-detected: Regression (continuous values detected)"
-                  }
-                </p>
+              {describe() && <p className="text-sm text-muted-foreground">{describe()}</p>}
+              {infoError && <p className="text-sm text-destructive">{infoError}</p>}
+              {(classificationProblem || regressionProblem) && (
+                <p className="text-sm text-destructive">{classificationProblem || regressionProblem}</p>
+              )}
+
+              {selectedRegressionFlag === 0 && binary && info && (
+                <div className="space-y-2">
+                  <Label className="text-sm font-medium">Event value (counted as 1)</Label>
+                  <Select value={eventValue ?? undefined} onValueChange={(value) => onEventValueChange?.(value)}>
+                    <SelectTrigger className="w-full">
+                      <SelectValue placeholder="Select the event value" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {info.values.map(value => (
+                        <SelectItem key={value} value={value}>{value}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-xs text-muted-foreground">
+                    Event rates in the tree are the share of records with this value.
+                  </p>
+                </div>
               )}
             </div>
           )}

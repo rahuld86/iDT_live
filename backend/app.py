@@ -1,7 +1,7 @@
-from flask import Flask, request, jsonify, Response
+from flask import Flask, request, jsonify, Response, g
 from werkzeug.exceptions import HTTPException
 from flask_cors import CORS
-from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
+from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, verify_jwt_in_request
 import pandas as pd
 import numpy as np
 import os
@@ -9,19 +9,24 @@ import json
 import traceback
 from datetime import datetime
 import tempfile
+import time
+import uuid
+import functools
+import logging
 from contextlib import contextmanager
 from util import (
     init_setup, build_tree, del_subtree, build_tree_node, split_node,
     find_var, best_split, eval_split, add_nodes, copy_node_wrapper,
     add_label, classify_dtype, create_node_datasets, find_var_regression, best_split_regression,
-    track_parents, extract_dtype, MAX_BRANCHES_LIMIT, MAX_DEPTH_LIMIT
+    track_parents, extract_dtype, MAX_BRANCHES_LIMIT, MAX_DEPTH_LIMIT, MAX_LABEL_LENGTH,
+    SplitValidationError
 )
 from data_checks import (
     CSVValidationError, load_validated_csv, suggest_drops, fetch_public_url
 )
 from session import (
     SessionState, SessionStore, LocalDiskDataFrameStore, DataFrameCache,
-    SessionManager, SessionDataExpired, SessionCleanup, start_cleanup_scheduler,
+    SessionManager, SessionDataExpired, SessionBusy, SessionCleanup, start_cleanup_scheduler,
     session_id_from_jwt
 )
 
@@ -45,7 +50,7 @@ try:
     S3_AVAILABLE = True
 except ImportError:
     S3_AVAILABLE = False
-    print("Warning: boto3 not available. S3 functionality will be disabled.")
+    logging.getLogger("idt").warning("boto3 not available; S3 functionality is disabled.")
 
 def get_s3_client():
     """Get S3 client with credentials from environment variables"""
@@ -60,12 +65,31 @@ def get_s3_client():
             region_name=os.getenv('AWS_REGION', 'us-east-1')
         )
     except Exception as e:
-        print(f"Warning: Could not initialize S3 client: {e}")
+        logger.warning(f"Warning: Could not initialize S3 client: {e}")
         return None
 
 def is_s3_path(path):
     """Check if path is an S3 path (s3://bucket/key)"""
-    return path and (path.startswith('s3://') or path.startswith('s3a://') or path.startswith('s3n://'))
+    return bool(path) and isinstance(path, str) and (path.startswith('s3://') or path.startswith('s3a://') or path.startswith('s3n://'))
+
+
+def _s3_allowed_prefixes():
+    raw = os.getenv('S3_ALLOWED_PREFIXES', '')
+    return [p.strip().replace('s3a://', 's3://').replace('s3n://', 's3://') for p in raw.split(',') if p.strip()]
+
+
+def check_s3_allowed(s3_path):
+    """Users may only read/write S3 under S3_ALLOWED_PREFIXES (e.g. s3://bucket/idt/).
+
+    With no prefixes configured S3 access is refused, so a logged-in user can never
+    reach arbitrary buckets the server's IAM role happens to have access to.
+    """
+    normalized = s3_path.replace('s3a://', 's3://').replace('s3n://', 's3://')
+    prefixes = _s3_allowed_prefixes()
+    if not prefixes:
+        raise PermissionError("S3 access is not enabled on this server (S3_ALLOWED_PREFIXES is not set).")
+    if '..' in normalized.split('/') or not any(normalized.startswith(p) for p in prefixes):
+        raise PermissionError(f"S3 path {s3_path} is outside the allowed location(s): {', '.join(prefixes)}")
 
 def parse_s3_path(s3_path):
     """Parse S3 path into bucket and key"""
@@ -89,6 +113,7 @@ def download_from_s3(s3_path, local_path):
     if not S3_AVAILABLE:
         raise ValueError("S3 support not available. Please install boto3.")
     
+    check_s3_allowed(s3_path)
     bucket, key = parse_s3_path(s3_path)
     if not bucket:
         raise ValueError(f"Invalid S3 path: {s3_path}. Missing bucket name. Format: s3://bucket/key")
@@ -104,7 +129,7 @@ def download_from_s3(s3_path, local_path):
         s3_client.head_object(Bucket=bucket, Key=key)
         # If exists, download it
         s3_client.download_file(bucket, key, local_path)
-        print(f"Successfully downloaded {s3_path} to {local_path}")
+        logger.info(f"Successfully downloaded {s3_path} to {local_path}")
         return local_path
     except ClientError as e:
         error_code = e.response.get('Error', {}).get('Code', '')
@@ -127,6 +152,7 @@ def upload_to_s3(local_path, s3_path):
     if not S3_AVAILABLE:
         raise ValueError("S3 support not available. Please install boto3.")
     
+    check_s3_allowed(s3_path)
     bucket, key = parse_s3_path(s3_path)
     if not bucket:
         raise ValueError(f"Invalid S3 path: {s3_path}. Missing bucket name.")
@@ -139,7 +165,7 @@ def upload_to_s3(local_path, s3_path):
     
     try:
         s3_client.upload_file(local_path, bucket, key)
-        print(f"Successfully uploaded {local_path} to {s3_path}")
+        logger.info(f"Successfully uploaded {local_path} to {s3_path}")
         return s3_path
     except ClientError as e:
         raise ValueError(f"Failed to upload to S3: {str(e)}")
@@ -189,19 +215,34 @@ app = Flask(__name__)
 from dotenv import load_dotenv
 load_dotenv()
 
-# Configure CORS for production
-CORS_ORIGINS = os.getenv('CORS_ORIGINS', '*').split(',')
-CORS(app, origins=CORS_ORIGINS, supports_credentials=True)
+logger = logging.getLogger('idt')
+if not logging.getLogger().handlers:
+    logging.basicConfig(level=os.getenv('LOG_LEVEL', 'INFO').upper(),
+                        format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 
-# Configure JWT
-app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY', 'change-this-secret-key')
+# CORS: only needed when the frontend is served from another origin (e.g. the
+# Vite dev server). Behind nginx both share one origin, so it stays off unless
+# CORS_ORIGINS lists explicit origins ("*" is not accepted with credentials).
+CORS_ORIGINS = [o.strip() for o in os.getenv('CORS_ORIGINS', '').split(',') if o.strip() and o.strip() != '*']
+if CORS_ORIGINS:
+    CORS(app, origins=CORS_ORIGINS, supports_credentials=True)
+
+# Configure JWT: refuse to run with a missing or placeholder secret (anyone could
+# forge tokens with a known default).
+_jwt_secret = os.getenv('JWT_SECRET_KEY', '')
+if len(_jwt_secret) < 16 or _jwt_secret == 'change-this-secret-key':
+    raise RuntimeError("JWT_SECRET_KEY must be set to a random value of at least 16 characters "
+                       "(run ./setup_user_password.sh).")
+app.config['JWT_SECRET_KEY'] = _jwt_secret
 app.config['JWT_ACCESS_TOKEN_EXPIRES'] = int(os.getenv('JWT_ACCESS_TOKEN_EXPIRES', 86400))  # 24 hours default
 jwt = JWTManager(app)
 
-# Do not impose an application-level upload size cap. Deployment platforms may
-# still enforce their own infrastructure limits, which the 413 handler below
-# formats as JSON when Flask receives the request.
-app.config['MAX_CONTENT_LENGTH'] = None
+# Upload size cap (MB). Larger requests get a JSON 413. 0 disables the cap.
+MAX_UPLOAD_MB = int(os.getenv('MAX_UPLOAD_MB', '1024'))
+app.config['MAX_CONTENT_LENGTH'] = MAX_UPLOAD_MB * 1024 * 1024 if MAX_UPLOAD_MB > 0 else None
+
+# Reading files by server-side path is for development/tests only.
+ALLOW_LOCAL_PATHS = os.getenv('ALLOW_LOCAL_PATHS', 'false').lower() == 'true'
 
 # Import auth utilities
 from auth import verify_user
@@ -251,7 +292,7 @@ if not globals().get('_cleanup_scheduler_started'):
         cleanup_scheduler = start_cleanup_scheduler(session_cleanup)
         _cleanup_scheduler_started = True
     except Exception as _sched_err:  # noqa: BLE001 - never block import on scheduler
-        print(f"Warning: could not start session cleanup scheduler: {_sched_err}")
+        logger.warning(f"Warning: could not start session cleanup scheduler: {_sched_err}")
 
 
 def validate_required_fields(data, required_fields):
@@ -261,19 +302,21 @@ def validate_required_fields(data, required_fields):
         return False, f"Missing required fields: {', '.join(missing_fields)}"
     return True, None
 
-def validate_file_exists(file_path):
-    """Validate that file exists and is accessible"""
-    if not file_path:
-        return False, "File path is required"
-    if not os.path.exists(file_path):
-        return False, f"File '{file_path}' not found"
-    return True, None
-
 def handle_error(error_msg, status_code=500):
-    """Standardized error handling"""
-    print(f"Error: {error_msg}")
-    print(traceback.format_exc())
+    """Standardized error response (the message is shown to the user)."""
+    if status_code >= 500:
+        logger.error("%s\n%s", error_msg, traceback.format_exc())
+    else:
+        logger.info("%s -> %s", status_code, error_msg)
     return jsonify({"error": error_msg}), status_code
+
+
+def internal_error(e, what="Unexpected server error"):
+    """500 without internals: details go to the log under a short reference."""
+    ref = uuid.uuid4().hex[:8]
+    logger.error("[ref %s] %s: %r\n%s", ref, what, e, ''.join(traceback.format_exception(e)))
+    return jsonify({"error": f"{what} (reference {ref}). Please try again; if it keeps happening, "
+                             f"share this reference with your administrator."}), 500
 
 
 def handle_storage_error(e):
@@ -323,16 +366,23 @@ def handle_storage_error(e):
     if _REDIS_CONNECTION_ERRORS and isinstance(e, _REDIS_CONNECTION_ERRORS):
         return handle_error("Session store unavailable", 503)
 
-    # Missing DataFrame key -> 400 (expired session data).
-    if isinstance(e, (SessionDataExpired, KeyError)):
+    # Missing DataFrame file -> 400 (expired session data). A bare KeyError is a
+    # bug, not an expired session, so it is not mapped here.
+    if isinstance(e, SessionDataExpired):
         return handle_error("Session data expired, please re-upload", 400)
+    if isinstance(e, SessionBusy):
+        return handle_error(str(e), 409)
+    if isinstance(e, PermissionError):
+        return handle_error(str(e), 403)
+    # Our own validation errors carry a message meant for the user.
+    if isinstance(e, ValueError):
+        return handle_error(str(e), 400)
 
-    # Parquet / filesystem IO failure -> 500 with storage context.
+    # Parquet / filesystem IO failure -> 500 (details only in the log).
     if isinstance(e, (OSError, IOError)):
-        return handle_error(f"Storage error: {e}", 500)
+        return internal_error(e, "Storage error")
 
-    # Fall back to the prior generic 500 behavior.
-    return handle_error(str(e), 500)
+    return internal_error(e)
 
 
 # --------------------------------------------------------------------------- #
@@ -380,6 +430,7 @@ def local_source(source, suffix):
             yield temp
         elif is_s3_path(source):
             temp = _temp_path(suffix)
+            check_s3_allowed(source)
             try:
                 download_from_s3(source, temp)
             except Exception as e:
@@ -389,12 +440,23 @@ def local_source(source, suffix):
             temp = _temp_path(suffix)
             try:
                 response = fetch_public_url(source)
+                limit = app.config.get('MAX_CONTENT_LENGTH')
+                size = 0
+                with open(temp, 'wb') as f:
+                    for chunk in response.iter_content(chunk_size=1024 * 1024):
+                        size += len(chunk)
+                        if limit and size > limit:
+                            raise DownloadError(f"The file at the URL is larger than the {MAX_UPLOAD_MB} MB limit.")
+                        f.write(chunk)
+            except DownloadError:
+                raise
             except Exception as e:
                 raise DownloadError(f"Failed to download file from URL: {e}")
-            with open(temp, 'wb') as f:
-                f.write(response.content)
             yield temp
         else:
+            if not ALLOW_LOCAL_PATHS:
+                raise PermissionError("Reading files from a server path is not allowed. Upload the file, "
+                                      "or give an http(s):// URL or an s3:// path.")
             for candidate in _local_candidates(source):
                 if os.path.exists(candidate):
                     yield candidate
@@ -456,23 +518,89 @@ class DataFileRequired(Exception):
         super().__init__("data file required")
 
 
-def encode_target(target_values, regression_flag):
-    """Return the target as numbers: 0/1 for classification, numeric for regression."""
-    if regression_flag == 1 and pd.api.types.is_numeric_dtype(target_values):
-        return target_values
+def _same_value(a, b):
+    return str(a).strip() == str(b).strip()
+
+
+def describe_target(series):
+    """Facts about a candidate target used to suggest classification vs regression."""
+    values = series.dropna()
+    distinct = pd.unique(values)
+    numeric = pd.api.types.is_numeric_dtype(series) or pd.to_numeric(values, errors='coerce').notna().all()
+    counts = values.astype(str).value_counts()
+    info = {
+        'distinct_count': int(len(distinct)),
+        'missing_count': int(series.isna().sum()),
+        'is_numeric': bool(numeric),
+        'values': [str(v) for v in counts.index[:20]],
+        'suggested_type': None,
+        'suggested_event': None,
+    }
+    if len(distinct) == 2:
+        info['suggested_type'] = 0
+        as_text = [str(v).strip() for v in counts.index]
+        lowered = [v.lower() for v in as_text]
+        event_words = ('1', '1.0', 'yes', 'y', 'true', 't', 'bad', 'default', 'event', 'positive', 'fraud', 'churn')
+        preferred = [v for v, low in zip(as_text, lowered) if low in event_words]
+        # Prefer an obvious event label, otherwise the minority class.
+        info['suggested_event'] = preferred[0] if preferred else as_text[-1]
+    elif numeric and len(distinct) > 2:
+        info['suggested_type'] = 1
+    return info
+
+
+def encode_target(target_values, regression_flag, event_value=None):
+    """Target as numbers: 0/1 for classification (1 = ``event_value``), numeric for regression.
+
+    Missing target values stay NaN; callers drop those rows.
+    """
     if regression_flag == 1:
         values = pd.to_numeric(target_values, errors='coerce')
-        if values.notna().sum() == target_values.notna().sum():
-            return values
-        # Non-numeric regression target: keep the historical two-value mapping.
-    if target_values.dtype == 'object' or pd.api.types.is_string_dtype(target_values) or pd.api.types.is_bool_dtype(target_values):
-        unique_values = target_values.dropna().unique()
-        if len(unique_values) != 2:
-            raise ValueError(f"Target variable must have exactly 2 unique values, found {len(unique_values)}")
-        # First unique value -> 1, second -> 0 (unchanged mapping).
-        return target_values.map({unique_values[0]: 1, unique_values[1]: 0})
-    return target_values
+        bad = target_values.notna() & values.isna()
+        if bad.any():
+            examples = ', '.join(repr(str(v)) for v in pd.unique(target_values[bad])[:3])
+            raise ValueError(f"A regression target must be numeric; found {examples}. "
+                             "Choose Binary Classification for a two-valued target.")
+        return values
+    distinct = pd.unique(target_values.dropna())
+    if len(distinct) != 2:
+        shown = ', '.join(repr(str(v)) for v in distinct[:5])
+        raise ValueError(f"A classification target must have exactly 2 distinct values; found "
+                         f"{len(distinct)} ({shown}{', ...' if len(distinct) > 5 else ''}).")
+    if event_value is None or str(event_value) == '':
+        as_numbers = pd.to_numeric(pd.Series(distinct), errors='coerce')
+        if as_numbers.notna().all() and set(as_numbers) == {0, 1}:
+            event_value = 1
+        else:
+            event_value = distinct[0]  # historical behaviour when no event is chosen
+    matches = [v for v in distinct if _same_value(v, event_value) or
+               (pd.notna(pd.to_numeric(pd.Series([v]), errors='coerce')[0]) and
+                pd.to_numeric(pd.Series([v]), errors='coerce')[0] == pd.to_numeric(pd.Series([event_value]), errors='coerce')[0])]
+    if not matches:
+        raise ValueError(f"The event value {event_value!r} is not one of the target's values "
+                         f"({', '.join(repr(str(v)) for v in distinct)}).")
+    event = matches[0]
+    encoded = (target_values == event).astype(float)
+    return encoded.where(target_values.notna())
 
+
+def build_tree_frame(df, feature_columns, badflag, regression_flag, event_value):
+    """Features + encoded 'badflag'; rows with a missing target are dropped.
+
+    Returns ``(df_for_tree, warnings)``.
+    """
+    frame = df[feature_columns].copy()
+    frame['badflag'] = encode_target(df[badflag], regression_flag, event_value)
+    warnings = []
+    missing = int(frame['badflag'].isna().sum())
+    if missing:
+        frame = frame[frame['badflag'].notna()].copy()
+        warnings.append(f"{missing} row(s) with a missing target value were left out of the tree.")
+    if frame.empty:
+        raise ValueError("Every row has a missing target value.")
+    if regression_flag != 1:
+        frame['badflag'] = frame['badflag'].astype(int)
+    return frame, warnings
 
 def store_uploaded_csv(sid, state, df, source, renames, extra=None):
     """Persist a freshly validated CSV on the session and build the upload response."""
@@ -497,6 +625,7 @@ def tree_export_payload(state, file_name):
     return {
         'file_name': file_name,
         'badflag': state.badflag,
+        'event_value': state.event_value,
         'regression_flag': state.regression_flag,
         'max_depth': state.max_depth,
         'min_node_split': state.min_node_split,
@@ -513,18 +642,104 @@ def tree_export_payload(state, file_name):
     }
 
 
+_UNLOCKED_ENDPOINTS = {'login', 'logout', 'health_check'}
+
+
+@app.before_request
+def _lock_workspace():
+    """Serialize the state-changing (POST) requests of one workspace."""
+    if request.method != 'POST' or request.endpoint in _UNLOCKED_ENDPOINTS:
+        return None
+    try:
+        verify_jwt_in_request(optional=True)
+        sid = session_id_from_jwt()
+    except Exception:  # noqa: BLE001 - the endpoint's own @jwt_required answers
+        return None
+    if not sid:
+        return None
+    try:
+        g.workspace_lock = session_manager.lock(sid)
+        g.workspace_lock.__enter__()
+    except SessionBusy as e:
+        g.workspace_lock = None
+        return handle_error(str(e), 409)
+    except Exception as e:  # noqa: BLE001 - Redis down etc.
+        g.workspace_lock = None
+        return handle_storage_error(e)
+    return None
+
+
+@app.teardown_request
+def _unlock_workspace(_exc):
+    lock = g.pop('workspace_lock', None)
+    if lock is not None:
+        try:
+            lock.__exit__(None, None, None)
+        except Exception:  # noqa: BLE001
+            logger.warning("Could not release a workspace lock", exc_info=True)
+
+
+def has_children(node_master_df, node_number):
+    return bool((node_master_df['parent_node'] == node_number).any())
+
+
+def require_node(node_master_df, node_number):
+    if node_number not in set(node_master_df['node_number']):
+        raise ValueError(f"Node {node_number} does not exist in the tree.")
+    return node_master_df[node_master_df['node_number'] == node_number].iloc[0]
+
+
+def normalize_list_values(x):
+    """Category values of one branch as a flat list of scalars."""
+    if x is None:
+        return []
+    if isinstance(x, (np.ndarray, pd.Series)):
+        return list(x)
+    if isinstance(x, list):
+        out = []
+        for v in x:
+            out.extend(list(v) if isinstance(v, (np.ndarray, pd.Series)) else [v])
+        return out
+    return [x]
+
+
+def splits_frame(splits_data, variable_name):
+    """The client's branches as the DataFrame add_nodes / eval_split expect."""
+    if not isinstance(splits_data, list) or len(splits_data) == 0:
+        raise ValueError("splits must be a non-empty list")
+    df = pd.DataFrame(splits_data)
+    for bound in ('lower_bound', 'upper_bound'):
+        if bound not in df.columns:
+            df[bound] = None
+    df['variable'] = variable_name
+    if 'missing' not in df.columns:
+        df['missing'] = 0
+    df['missing'] = pd.to_numeric(df['missing'], errors='coerce').fillna(0).astype(int)
+    if 'list_values' not in df.columns:
+        df['list_values'] = [[] for _ in range(len(df))]
+    else:
+        df['list_values'] = df['list_values'].apply(normalize_list_values)
+    return df
+
+
+# Failed logins per username + client address; locked out after too many.
+LOGIN_MAX_FAILURES = int(os.getenv('LOGIN_MAX_FAILURES', '10'))
+LOGIN_LOCKOUT_SECONDS = int(os.getenv('LOGIN_LOCKOUT_SECONDS', '900'))
+
+
+def _login_key(username):
+    addr = request.headers.get('X-Real-IP') or request.remote_addr or '?'
+    return f"loginfail:{username.lower()}:{addr}"
+
+
 @app.errorhandler(413)
 def handle_payload_too_large(error):
     """Return a JSON body for oversized uploads (HTTP 413).
 
     This handler also covers request-size limits applied outside the app and
     formats the response as JSON."""
-    return jsonify({"error": "Payload Too Large"}), 413
-
-@app.route('/api/test', methods=['GET'])
-def test():
-    """Test endpoint to verify backend is working"""
-    return jsonify({"message": "Backend is working", "timestamp": str(datetime.now())})
+    limit = f" (limit {MAX_UPLOAD_MB} MB)" if MAX_UPLOAD_MB > 0 else ""
+    return jsonify({"error": f"The file is too large{limit}."}), 413
 
 @app.route('/api/login', methods=['POST'])
 def login():
@@ -540,20 +755,31 @@ def login():
         if not username or not password:
             return handle_error("Username and password are required", 400)
         
+        store = session_manager._session_store
+        key = _login_key(username)
+        try:
+            if store.get_int(key) >= LOGIN_MAX_FAILURES:
+                return handle_error("Too many failed login attempts. Please try again in "
+                                    f"{LOGIN_LOCKOUT_SECONDS // 60} minutes.", 429)
+        except Exception:  # noqa: BLE001 - never block logins because Redis hiccuped
+            store = None
+
         # Verify credentials
         if verify_user(username, password):
-            # Create JWT token
+            if store is not None:
+                store.delete_key(key)
             access_token = create_access_token(identity=username)
             return jsonify({
                 'access_token': access_token,
                 'username': username,
                 'message': 'Login successful'
             })
-        else:
-            return handle_error("Invalid username or password", 401)
-    
+        if store is not None:
+            store.incr_with_ttl(key, LOGIN_LOCKOUT_SECONDS)
+        return handle_error("Invalid username or password", 401)
+
     except Exception as e:
-        return handle_error(f"Login error: {str(e)}", 500)
+        return internal_error(e, "Login failed")
 
 @app.route('/api/logout', methods=['POST'])
 @jwt_required()
@@ -660,6 +886,7 @@ def importTree():
         state.file_name = source_display_name(data_source)
         state.original_data_source = state.file_name
         state.badflag = badflag
+        state.event_value = None if data.get("event_value") in (None, '') else str(data.get("event_value"))
         state.regression_flag = int(data.get("regression_flag", state.regression_flag or 0) or 0)
         state.max_depth = data.get("max_depth", 5)
         state.min_node_split = data.get("min_node_split", 500)
@@ -672,8 +899,8 @@ def importTree():
         node_master_read = pd.DataFrame(data.get("node_master"))
         state.column_renames = {**saved_renames, **applied_renames}
 
-        df_for_tree = df[df_col_small.column_name].copy()
-        df_for_tree['badflag'] = encode_target(df[state.badflag], state.regression_flag)
+        df_for_tree, import_warnings = build_tree_frame(
+            df, list(df_col_small.column_name), state.badflag, state.regression_flag, state.event_value)
 
         # Check if variables in node_master exist in the dataset
         if 'variable' in node_master_read.columns:
@@ -697,8 +924,12 @@ def importTree():
         state.node_master = df_to_json_safe(node_master_read)
         session_manager.persist(sid, state)
 
+        # Every split must replay cleanly on this data (raises with the reason if not).
+        create_node_datasets(df_for_tree, df_col_df, node_master_read)
+
         return jsonify({"node_master": df_to_json_safe(node_master_read),
-                        "column_renames": state.column_renames})
+                        "column_renames": state.column_renames,
+                        "warnings": import_warnings})
 
     except Exception as e:
         return handle_storage_error(e)
@@ -772,9 +1003,6 @@ def getImportDiagnostics():
         return jsonify(diagnostics)
     
     except Exception as e:
-        print(f"Error in getImportDiagnostics: {str(e)}")
-        import traceback
-        print(f"Traceback: {traceback.format_exc()}")
         return handle_storage_error(e)
 
 @app.route('/api/upload', methods=['POST'])
@@ -840,12 +1068,44 @@ def setTarget():
         
         if target not in df.columns:
             return handle_error(f"Target variable '{target}' not found in data", 400)
-        
+
+        event_value = data.get("event_value")
+        event_value = None if event_value is None or str(event_value) == '' else str(event_value)
+        # Fail now (with a clear message) rather than later in data setup.
+        encoded = encode_target(df[target], regression_flag, event_value)
+        warnings = []
+        missing = int(df[target].isna().sum())
+        if missing:
+            warnings.append(f"{missing} row(s) have no target value; they will be left out of the tree.")
+
         state.badflag = target
         state.regression_flag = regression_flag
+        state.event_value = event_value
         session_manager.persist(sid, state)
-        
-        return jsonify({"message": f"Target variable set to {target}"})
+
+        body = {"message": f"Target variable set to {target}", "warnings": warnings}
+        if regression_flag == 0:
+            body["event_rate"] = float(encoded.mean())
+        return jsonify(body)
+
+    except Exception as e:
+        return handle_storage_error(e)
+
+
+@app.route('/api/targetInfo', methods=['POST'])
+@jwt_required()
+def targetInfo():
+    """Facts about a candidate target over the whole file (not just the preview rows)."""
+    try:
+        data = request.get_json() or {}
+        target = data.get("target")
+        state = session_manager.resolve(session_id_from_jwt())
+        df = session_manager.active_df(state)
+        if df is None:
+            return handle_error("No data loaded. Please upload a file first.", 400)
+        if target not in df.columns:
+            return handle_error(f"Target variable '{target}' not found in data", 400)
+        return jsonify(describe_target(df[target]))
     
     except Exception as e:
         return handle_storage_error(e)
@@ -928,21 +1188,17 @@ def keepVar():
         if unknown:
             return handle_error(f"Unknown column(s): {unknown}", 400)
         df_col = pd.DataFrame(list(data.items()), columns=['column_name', 'datatype'])
-        print(f"df_col created: {df_col}")
         # Persist the mapper as JSON-serializable rows on the session.
         state.df_col = df_col.to_dict('records')
         
         df_col_small = df_col[df_col['datatype'].isin(['numerical', 'categorical'])]
         if df_col_small.empty:
             return handle_error("Every variable is set to drop. Keep at least one predictor.", 400)
-        print(f"df_col_small after filtering: {df_col_small}")
         
         # Convert to list to ensure proper column selection
         feature_columns = df_col_small['column_name'].tolist()
-        print(f"Feature columns to use: {feature_columns}")
         
         df_for_tree = df[feature_columns].copy()
-        print(f"df_for_tree columns after feature selection: {list(df_for_tree.columns)}")
 
         # Numerical predictors must actually be numeric for the binning code.
         for column in df_col_small[df_col_small['datatype'] == 'numerical']['column_name']:
@@ -955,18 +1211,22 @@ def keepVar():
                         f"(e.g. {bad.astype(str).head(3).tolist()}). Set it to categorical instead.", 400)
                 df_for_tree[column] = converted
 
-        # Convert target variable to numeric (0/1) for tree building
-        try:
-            df_for_tree['badflag'] = encode_target(df[state.badflag], state.regression_flag)
-        except ValueError as e:
-            return handle_error(str(e), 400)
-        
+        # Target as 0/1 (or numeric); rows without a target are left out.
+        df_for_tree['badflag'] = encode_target(df[state.badflag], state.regression_flag, state.event_value)
+        missing_target = int(df_for_tree['badflag'].isna().sum())
+        df_for_tree = df_for_tree[df_for_tree['badflag'].notna()].copy()
+        if df_for_tree.empty:
+            return handle_error("Every row has a missing target value.", 400)
+        if state.regression_flag != 1:
+            df_for_tree['badflag'] = df_for_tree['badflag'].astype(int)
+
         # Persist the processed heavy frame to the DataFrameStore.
         state.df_for_tree_key = session_manager.set_dataframe(sid, state, "df_for_tree", df_for_tree)
+        state.X_col = feature_columns
         session_manager.persist(sid, state)
-        
-        column_names = df_for_tree.columns.tolist()
-        return jsonify({'columnsList': column_names})
+
+        warnings = [f"{missing_target} row(s) with a missing target value were left out of the tree."] if missing_target else []
+        return jsonify({'columnsList': df_for_tree.columns.tolist(), 'warnings': warnings})
     
     except Exception as e:
         return handle_storage_error(e)
@@ -1087,6 +1347,7 @@ def autoTree():
             state.monotonic, state.unique_var, state.criteria
         )
 
+        state.X_col = [c for c in df_for_tree.columns if c != 'badflag']
         state.node_master = df_to_json_safe(node_master)
         session_manager.persist(sid, state)
 
@@ -1120,27 +1381,12 @@ def delSubTree():
         node_master_df = pd.DataFrame(state.node_master)
         node_datasets = session_manager.node_datasets_for(state)
 
+        require_node(node_master_df, node_number)
         node_master_df, node_datasets = del_subtree(
             node_master_df, node_datasets, node_number
         )
-        
-        # After deleting subtree, ensure the parent node is marked as a non-leaf node
-        # This is crucial for auto training to work properly
-        if node_number in node_master_df['node_number'].values:
-            print(f"Marking node {node_number} as non-leaf after deleting subtree")
-            node_master_df.loc[node_master_df['node_number'] == node_number, 'leaf_flag'] = 0
-            print(f"Node {node_number} leaf_flag set to 0")
-        
-        # After deleting subtree, ensure all remaining data is assigned to the root node
-        # This is crucial for auto training to work properly.
-        # node_datasets is transient (never persisted); this reassignment only
-        # affects the in-request computation. The persisted leaf_flag mutation on
-        # node_master_df is what matters across requests.
-        if node_number == 1:  # If deleting from root node
-            print("Deleting subtree from root node - reassigning all data to root node")
-            node_datasets = session_manager.active_df_for_tree(state).copy()
-            node_datasets['node_number'] = 1
-            print(f"Reassigned all data to root node. node_datasets shape: {node_datasets.shape}")
+        # The node is now open for splitting again (not a final leaf).
+        node_master_df.loc[node_master_df['node_number'] == node_number, 'leaf_flag'] = 0
 
         state.node_master = df_to_json_safe(node_master_df)
         session_manager.persist(sid, state)
@@ -1155,7 +1401,6 @@ def delSubTree():
 def autoTrainSubTree():
     """Automatically train subtree from specified node"""
     try:
-        print("=== AUTO TRAIN SUBTREE ENDPOINT CALLED ===")
         data = request.get_json()
         if not data:
             return handle_error("No JSON data provided", 400)
@@ -1166,7 +1411,6 @@ def autoTrainSubTree():
             return handle_error(error_msg, 400)
         
         node_number = data.get("node_number")
-        print(f"Processing auto train for node: {node_number}")
         
         sid = session_id_from_jwt()
         state = session_manager.resolve(sid)
@@ -1192,14 +1436,11 @@ def autoTrainSubTree():
         node_datasets = session_manager.node_datasets_for(state)
         df_col_df = pd.DataFrame(state.df_col)
 
-        print(f"Auto training subtree for node {node_number}")
-        print(f"Node master shape: {node_master_df.shape}")
-        print(f"Node datasets shape: {node_datasets.shape}")
-        print(f"df_for_tree shape: {df_for_tree.shape}")
-        print(f"X_col: {list(state.X_col)}")
-        print(f"df_col shape: {df_col_df.shape}")
-
-        print("About to call build_tree_node...")
+        # Replace any existing subtree in the same request, so a failure leaves
+        # the tree unchanged.
+        if has_children(node_master_df, node_number):
+            node_master_df, node_datasets = del_subtree(node_master_df, node_datasets, node_number)
+        node_master_df.loc[node_master_df['node_number'] == node_number, 'leaf_flag'] = 0
         node_master_df, node_datasets = build_tree_node(
             df_for_tree, 'badflag', state.max_depth,
             state.min_node_split, state.min_leaf_size,
@@ -1207,7 +1448,6 @@ def autoTrainSubTree():
             node_master_df, node_datasets, df_col_df, state.regression_flag,
             state.monotonic, state.unique_var, state.criteria
         )
-        print("build_tree_node completed successfully")
 
         state.node_master = df_to_json_safe(node_master_df)
         session_manager.persist(sid, state)
@@ -1215,14 +1455,7 @@ def autoTrainSubTree():
         return jsonify({"node_master": df_to_json_safe(node_master_df)})
     
     except Exception as e:
-        print(f"Error in autoTrainSubTree: {str(e)}")
-        print(f"Exception type: {type(e)}")
-        import traceback
-        print(f"Traceback: {traceback.format_exc()}")
-        if isinstance(e, (HTTPException, SessionDataExpired, KeyError)) or (
-                _REDIS_CONNECTION_ERRORS and isinstance(e, _REDIS_CONNECTION_ERRORS)):
-            return handle_storage_error(e)
-        return handle_error(f"Auto train failed: {str(e)}")
+        return handle_storage_error(e)
 
 @app.route('/api/findSplit', methods=['POST'])
 @jwt_required()
@@ -1250,6 +1483,18 @@ def findSplit():
         node_datasets = session_manager.node_datasets_for(state)
         df_col_df = pd.DataFrame(state.df_col)
 
+        node = require_node(node_master_df, node_number)
+        if has_children(node_master_df, node_number):
+            if not data.get("replace"):
+                return handle_error(f"Node {node_number} is already split. Delete its subtree first "
+                                    "(or confirm replacing it).", 409)
+            node_master_df, node_datasets = del_subtree(node_master_df, node_datasets, node_number)
+        if float(node['level']) >= float(state.max_depth):
+            return handle_error(f"Node {node_number} is at the maximum depth ({state.max_depth}). "
+                                "Increase Max Depth in the tree attributes to split it.", 400)
+        if float(node['count']) < float(state.min_node_split):
+            return handle_error(f"Node {node_number} has {int(node['count'])} records, fewer than the "
+                                f"minimum to split ({state.min_node_split}).", 400)
         var_list = track_parents(node_master_df, node_number) if state.unique_var == 1 else []
         node_master_df, node_datasets = split_node(
             node_number, state.min_leaf_size, state.max_branches,
@@ -1302,6 +1547,9 @@ def findVar():
                 'badflag', df_col_df
             )
 
+        if state.unique_var == 1:
+            used = set(track_parents(pd.DataFrame(state.node_master), node_number))
+            top_vars = top_vars[~top_vars['variable'].isin(used)]
         return jsonify({"top_vars": df_to_json_safe(top_vars)})
     
     except Exception as e:
@@ -1338,6 +1586,7 @@ def variableInfo():
         variable_name = data.get("variable_name")
         if variable_name not in (state.X_col or []):
             return handle_error(f"Variable '{variable_name}' is not one of the tree's predictors", 400)
+        require_node(pd.DataFrame(state.node_master), data.get("node_number"))
         node_datasets = session_manager.node_datasets_for(state)
         return jsonify(_variable_info(node_datasets, data.get("node_number"), variable_name, pd.DataFrame(state.df_col)))
     except Exception as e:
@@ -1424,53 +1673,7 @@ def evalSplit():
         node_datasets = session_manager.node_datasets_for(state)
         df_col_df = pd.DataFrame(state.df_col)
 
-        # Create DataFrame and add required columns
-        df = pd.DataFrame(splits_data)
-        for bound in ('lower_bound', 'upper_bound'):
-            if bound not in df.columns:
-                df[bound] = None
-        
-        # Add missing columns that eval_split expects
-        df['variable'] = variable_name
-        # Use missing values from input data if provided, otherwise default to False
-        if 'missing' not in df.columns:
-            df['missing'] = False  # Default to no missing values
-        else:
-            # Ensure missing values are integers (0/1)
-            df['missing'] = pd.to_numeric(df['missing'], errors='coerce').fillna(0).astype(int)
-        
-        # For categorical variables, use the list_values from the input data
-        if 'list_values' not in df.columns:
-            df['list_values'] = [[] for _ in range(len(df))]  # Default empty list
-        else:
-            # Ensure list_values are properly formatted as flat lists of scalars
-            def normalize_list_values(x):
-                if x is None:
-                    return []
-                if isinstance(x, list):
-                    # If contains numpy arrays/Series, flatten them
-                    out = []
-                    for v in x:
-                        try:
-                            import numpy as np
-                            import pandas as pd
-                            if isinstance(v, (np.ndarray, pd.Series)):
-                                out.extend(list(v))
-                            else:
-                                out.append(v)
-                        except Exception:
-                            out.append(v)
-                    return out
-                try:
-                    import numpy as np
-                    import pandas as pd
-                    if isinstance(x, (np.ndarray, pd.Series)):
-                        return list(x)
-                except Exception:
-                    pass
-                return [x]
-
-            df['list_values'] = df['list_values'].apply(normalize_list_values)
+        df = splits_frame(splits_data, variable_name)
         
         df_out = eval_split(node_number, node_datasets, 'badflag', df, df_col_df)
         
@@ -1511,56 +1714,19 @@ def addNode():
         node_datasets = session_manager.node_datasets_for(state)
         df_col_df = pd.DataFrame(state.df_col)
 
-        # Create DataFrame and add required columns
-        df = pd.DataFrame(splits_data)
-        for bound in ('lower_bound', 'upper_bound'):
-            if bound not in df.columns:
-                df[bound] = None
-        
-        # Add missing columns that add_nodes expects
-        df['variable'] = variable_name
-        # Use missing values from input data if provided, otherwise default to 0
-        if 'missing' not in df.columns:
-            df['missing'] = 0  # Default to no missing values
-        else:
-            # Ensure missing values are integers (0/1)
-            df['missing'] = pd.to_numeric(df['missing'], errors='coerce').fillna(0).astype(int)
-        # Use list_values from input data if provided, otherwise default to empty list
-        if 'list_values' not in df.columns:
-            df['list_values'] = [[] for _ in range(len(df))]
-        else:
-            # Normalize list_values to flat lists of scalars
-            def normalize_list_values(x):
-                if x is None:
-                    return []
-                if isinstance(x, list):
-                    out = []
-                    for v in x:
-                        try:
-                            import numpy as np
-                            import pandas as pd
-                            if isinstance(v, (np.ndarray, pd.Series)):
-                                out.extend(list(v))
-                            else:
-                                out.append(v)
-                        except Exception:
-                            out.append(v)
-                    return out
-                try:
-                    import numpy as np
-                    import pandas as pd
-                    if isinstance(x, (np.ndarray, pd.Series)):
-                        return list(x)
-                except Exception:
-                    pass
-                return [x]
+        df = splits_frame(splits_data, variable_name)
+        require_node(node_master_df, node_number)
+        if has_children(node_master_df, node_number):
+            if not data.get("replace"):
+                return handle_error(f"Node {node_number} is already split. Delete its subtree first "
+                                    "(or confirm replacing it).", 409)
+            # Same request: if the new split is rejected, the old one stays.
+            node_master_df, node_datasets = del_subtree(node_master_df, node_datasets, node_number)
 
-            df['list_values'] = df['list_values'].apply(normalize_list_values)
-        
         try:
             node_master_df, node_datasets = add_nodes(
                 df, node_number, state.max_depth, state.min_node_split,
-                0, node_master_df, node_datasets, 'badflag', df_col_df
+                0, node_master_df, node_datasets, 'badflag', df_col_df, validate=True
             )
         except ValueError as e:
             return handle_error(str(e), 400)
@@ -1615,6 +1781,42 @@ def copyNode():
     
     except Exception as e:
         return handle_storage_error(e)
+
+@app.route('/api/restoreTree', methods=['POST'])
+@jwt_required()
+def restoreTree():
+    """Put back an earlier version of the tree (Undo). Splits are replayed on the data first."""
+    try:
+        data = request.get_json() or {}
+        rows = data.get("node_master")
+        if not isinstance(rows, list) or not rows:
+            return handle_error("node_master must be a non-empty list", 400)
+        sid = session_id_from_jwt()
+        state = session_manager.resolve(sid)
+        if state.node_master is None or state.df_for_tree_key is None:
+            return handle_error("No tree initialized. Please initialize tree first.", 400)
+        node_master_df = pd.DataFrame(rows)
+        needed = {'node_number', 'parent_node', 'level', 'branch', 'variable', 'lower_bound',
+                  'upper_bound', 'list_values', 'missing', 'count', 'events', 'leaf_flag'}
+        if not needed.issubset(node_master_df.columns):
+            return handle_error(f"node_master is missing columns: {sorted(needed - set(node_master_df.columns))}", 400)
+        allowed = set(state.X_col or []) | {'Parent', ''}
+        unknown = sorted(set(node_master_df['variable'].dropna()) - allowed)
+        if unknown:
+            return handle_error(f"Unknown variable(s) in the tree: {unknown}", 400)
+        df_for_tree = session_manager.active_df_for_tree(state)
+        _, node_datasets = create_node_datasets(df_for_tree, pd.DataFrame(state.df_col), node_master_df)
+        actual = node_datasets.groupby('node_number').size()
+        leaves = node_master_df[~node_master_df['node_number'].isin(node_master_df['parent_node'])]
+        for _, leaf in leaves.iterrows():
+            if int(actual.get(leaf['node_number'], 0)) != int(leaf['count']):
+                return handle_error("This tree version does not match the current data.", 400)
+        state.node_master = df_to_json_safe(node_master_df)
+        session_manager.persist(sid, state)
+        return jsonify({"node_master": state.node_master})
+    except Exception as e:
+        return handle_storage_error(e)
+
 
 @app.route('/api/labelNode', methods=['POST'])
 @jwt_required()

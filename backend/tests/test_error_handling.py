@@ -175,7 +175,9 @@ def test_parquet_read_failure_returns_500_with_context(app_client, monkeypatch):
     assert resp.status_code == 500
     body = resp.get_json()
     assert "Storage error" in body["error"]
-    assert "disk fail" in body["error"]
+    assert "reference" in body["error"]
+    # Internal details are logged, never sent to the browser.
+    assert "disk fail" not in body["error"]
 
 
 # --------------------------------------------------------------------------- #
@@ -197,6 +199,6 @@ def test_oversized_upload_returns_413_json(app_client):
             headers=auth_headers,
         )
         assert resp.status_code == 413
-        assert resp.get_json() == {"error": "Payload Too Large"}
+        assert "too large" in resp.get_json()["error"]
     finally:
         flask_app.config["MAX_CONTENT_LENGTH"] = original_limit

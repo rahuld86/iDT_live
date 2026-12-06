@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import urllib.parse
+import time
 import uuid
 from abc import ABC, abstractmethod
 from typing import List, Optional
@@ -140,6 +141,10 @@ class DataFrameStore(ABC):
         """Return every opaque key across all sessions (used by cleanup)."""
         raise NotImplementedError
 
+    def age_seconds(self, key: str) -> Optional[float]:
+        """Seconds since ``key`` was written, or None if unknown."""
+        return None
+
 
 class LocalDiskDataFrameStore(DataFrameStore):
     """Local-disk (parquet) implementation of :class:`DataFrameStore` (Phase 1).
@@ -226,6 +231,12 @@ class LocalDiskDataFrameStore(DataFrameStore):
             os.remove(path)
         except FileNotFoundError:
             pass
+
+    def age_seconds(self, key: str) -> Optional[float]:
+        try:
+            return max(0.0, time.time() - os.path.getmtime(self._path_for_key(key)))
+        except OSError:
+            return None
 
     def list_keys(self, session_id: str) -> List[str]:
         """Return the opaque keys currently stored for ``session_id``."""

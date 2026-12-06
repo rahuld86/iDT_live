@@ -10,7 +10,7 @@ from .cache import DataFrameCache
 from .cleanup import SessionCleanup
 from .dataframe_store import DataFrameStore, LocalDiskDataFrameStore
 from .identity import session_id_from_jwt
-from .manager import SessionDataExpired, SessionManager
+from .manager import SessionBusy, SessionDataExpired, SessionManager
 from .scheduler import start_cleanup_scheduler
 from .state import SessionState
 from .store_redis import SessionStore
@@ -23,6 +23,7 @@ __all__ = [
     "DataFrameCache",
     "SessionManager",
     "SessionDataExpired",
+    "SessionBusy",
     "SessionCleanup",
     "start_cleanup_scheduler",
     "session_id_from_jwt",

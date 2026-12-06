@@ -51,7 +51,16 @@ const TreeNodeContextMenu = ({ isOpen, position, onClose, onAction, copiedNodeNu
 
   if (!isOpen) return null;
 
-  const baseMenuItems = [
+  interface MenuItem {
+    id: string;
+    label: string;
+    icon: React.ComponentType<{ className?: string }> | null;
+    action: (() => void) | null;
+    disabled?: boolean;
+    destructive?: boolean;
+  }
+
+  const baseMenuItems: MenuItem[] = [
     { 
       id: 'auto-train', 
       label: 'Auto train', 
@@ -72,7 +81,7 @@ const TreeNodeContextMenu = ({ isOpen, position, onClose, onAction, copiedNodeNu
     }
   ];
 
-  const editSplitItem = {
+  const editSplitItem: MenuItem = {
     id: 'edit-split', 
     label: 'Edit split', 
     icon: Edit3,
@@ -80,7 +89,7 @@ const TreeNodeContextMenu = ({ isOpen, position, onClose, onAction, copiedNodeNu
     disabled: !isParentNode
   };
 
-  const allMenuItems = [
+  const allMenuItems: MenuItem[] = [
     ...baseMenuItems,
     editSplitItem,
     { 

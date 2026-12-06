@@ -81,7 +81,13 @@ guide for configuration and lifecycle details.
 
 ## Dependencies
 
-The exact runtime and test dependency versions are pinned in `requirements.txt`.
+Runtime dependencies are pinned in `requirements.txt`; test-only ones in
+`requirements-dev.txt`. Run the tests with:
+
+```bash
+pip install -r requirements-dev.txt
+JWT_SECRET_KEY=any-local-test-secret-1234 python -m pytest -q
+```
 
 ## Development
 

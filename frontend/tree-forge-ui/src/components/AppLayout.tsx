@@ -36,6 +36,11 @@ export const AppLayout = () => {
             variant="outline"
             className="h-9 shrink-0"
             onClick={() => {
+              const ok = window.confirm(
+                "Sign out?\n\nYour current tree stays on the server for 24 hours of inactivity. " +
+                "Use Save Tree to keep a copy you can import later."
+              );
+              if (!ok) return;
               authService.logout();
               navigate("/", { replace: true });
             }}

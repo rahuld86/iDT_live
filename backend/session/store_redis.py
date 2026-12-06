@@ -154,3 +154,30 @@ class SessionStore:
         """
         self._client.expire(_session_key(session_id), self._ttl_seconds)
         self._client.zadd(SESSION_INDEX_KEY, {session_id: time.time()})
+
+    # ------------------------------------------------------------------ #
+    # Per-session lock (SET NX EX); avoids lost updates from parallel requests
+    # ------------------------------------------------------------------ #
+    def acquire_lock(self, session_id: str, token: str, ttl_seconds: int) -> bool:
+        return bool(self._client.set(f"lock:{session_id}", token, nx=True, ex=ttl_seconds))
+
+    def release_lock(self, session_id: str, token: str) -> None:
+        key = f"lock:{session_id}"
+        if self._client.get(key) == token:
+            self._client.delete(key)
+
+    # ------------------------------------------------------------------ #
+    # Counters (login throttling)
+    # ------------------------------------------------------------------ #
+    def incr_with_ttl(self, key: str, ttl_seconds: int) -> int:
+        value = self._client.incr(key)
+        if value == 1:
+            self._client.expire(key, ttl_seconds)
+        return int(value)
+
+    def get_int(self, key: str) -> int:
+        value = self._client.get(key)
+        return int(value) if value else 0
+
+    def delete_key(self, key: str) -> None:
+        self._client.delete(key)

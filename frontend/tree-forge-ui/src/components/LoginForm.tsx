@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -12,6 +12,14 @@ export const LoginForm = () => {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+
+  // Sent here after the login expired (see apiService.handleUnauthorized).
+  useEffect(() => {
+    if (new URLSearchParams(location.search).get('expired') === '1') {
+      toast({ title: "Session Expired", description: "Your login has expired. Please sign in again." });
+      navigate('/', { replace: true });
+    }
+  }, []);
   const { toast } = useToast();
   const navigate = useNavigate();
   const location = useLocation();

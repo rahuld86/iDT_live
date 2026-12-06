@@ -112,7 +112,7 @@ def test_cleanup_deletes_iff_orphaned(sessions, live_mask, file_mask):
         }
         live_keys = {key for sid, key in written_keys.items() if live[sid]}
 
-        cleanup = SessionCleanup(session_store, df_store)
+        cleanup = SessionCleanup(session_store, df_store, grace_seconds=0)
 
         # --- First sweep ----------------------------------------------------
         deleted = cleanup.sweep()

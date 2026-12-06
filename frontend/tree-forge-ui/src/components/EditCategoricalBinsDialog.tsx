@@ -221,7 +221,6 @@ const EditCategoricalBinsDialog: React.FC<EditCategoricalBinsDialogProps> = ({
 
       
       // First, delete any existing subtree
-      await apiService.delSubTree(nodeNumber);
       
       // Call the addNode API (a bin holding only "Missing" becomes a separate missing node)
       const response = await apiService.addNode(nodeNumber, variableName, categoricalSplitsForApi(renumberedBins));

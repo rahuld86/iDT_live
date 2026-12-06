@@ -142,7 +142,9 @@ def test_set_target_after_upload_persists_badflag(app_client):
         headers=auth_headers,
     )
     assert resp.status_code == 200
-    assert resp.get_json() == {"message": "Target variable set to target"}
+    body = resp.get_json()
+    assert body["message"] == "Target variable set to target"
+    assert body["warnings"] == []
 
     state = manager.resolve(TEST_SID)
     assert state.badflag == "target"
@@ -167,7 +169,8 @@ def test_get_regression_flag_returns_persisted_value(app_client):
     _upload_csv(test_client, auth_headers)
     test_client.post(
         "/api/setTarget",
-        json={"target": "target", "regression_flag": 1},
+        # A regression target must be numeric (Yes/No is classification-only).
+        json={"target": "income", "regression_flag": 1},
         headers=auth_headers,
     )
 

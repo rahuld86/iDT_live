@@ -18,8 +18,4 @@ redis==5.0.8
 pyarrow==17.0.0
 APScheduler==3.10.4
 
-# --- Test-only dependencies ---
-pytest==8.3.3
-hypothesis==6.112.0
-fakeredis==2.24.1
-moto==5.0.14
+# Test-only dependencies are in requirements-dev.txt.

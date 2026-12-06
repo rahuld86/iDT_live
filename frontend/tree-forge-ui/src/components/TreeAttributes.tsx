@@ -5,7 +5,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { HelpCircle } from "lucide-react";
-import { TreeAttributes } from "@/types";
+import type { TreeAttributes } from "@/types";
 
 interface TreeAttributesProps {
   attributes: TreeAttributes;

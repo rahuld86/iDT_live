@@ -14,7 +14,12 @@ pass fakes (e.g. a ``fakeredis``-backed ``SessionStore`` and a temp-dir
 
 from __future__ import annotations
 
+import hashlib
+import json
+import time
 import uuid
+from collections import OrderedDict
+from contextlib import contextmanager
 from typing import Optional
 
 import pandas as pd
@@ -30,6 +35,10 @@ _NAME_TO_KEY_FIELD = {
     "df": "df_key",
     "df_for_tree": "df_for_tree_key",
 }
+
+
+class SessionBusy(Exception):
+    """Another request for the same workspace is still running."""
 
 
 class SessionDataExpired(Exception):
@@ -63,6 +72,8 @@ class SessionManager:
         The per-worker :class:`DataFrameCache` fronting the DataFrame store.
     """
 
+    NODE_CACHE_ENTRIES = 8
+
     def __init__(
         self,
         session_store: SessionStore,
@@ -72,6 +83,7 @@ class SessionManager:
         self._session_store = session_store
         self._dataframe_store = dataframe_store
         self._cache = cache
+        self._node_cache: OrderedDict = OrderedDict()
 
     # ------------------------------------------------------------------ #
     # Resolve / persist
@@ -83,7 +95,33 @@ class SessionManager:
         miss: an unknown ``session_id`` (including after logout or TTL expiry)
         yields a brand-new default :class:`SessionState`. Does not mutate TTL.
         """
-        return self._session_store.get_session(session_id)
+        state = self._session_store.get_session(session_id)
+        # Any use of the workspace (reads included) keeps it alive.
+        if state.df_key is not None or state.node_master is not None:
+            try:
+                self._session_store.touch(session_id)
+            except Exception:  # noqa: BLE001 - never fail a read on a TTL refresh
+                pass
+        return state
+
+    @contextmanager
+    def lock(self, session_id: str, ttl_seconds: int = 900, wait_seconds: float = 30.0):
+        """Serialize state-changing requests of one workspace.
+
+        Without it, two parallel requests (two tabs, a double click) each read the
+        session, change it and write it back, and one change is silently lost.
+        """
+        token = uuid.uuid4().hex
+        deadline = time.monotonic() + wait_seconds
+        while not self._session_store.acquire_lock(session_id, token, ttl_seconds):
+            if time.monotonic() >= deadline:
+                raise SessionBusy("Another action on your workspace is still running. "
+                                  "Please wait for it to finish and try again.")
+            time.sleep(0.1)
+        try:
+            yield
+        finally:
+            self._session_store.release_lock(session_id, token)
 
     def persist(self, session_id: str, state: SessionState) -> None:
         """Save ``state`` metadata and refresh the session TTL.
@@ -239,8 +277,23 @@ class SessionManager:
         # session package decoupled from the Flask app's util module.
         from util import create_node_datasets
 
+        # Replaying every split is the expensive part of each tree request; reuse
+        # the result while the data version and the tree's splits are unchanged.
+        split_cols = ['node_number', 'parent_node', 'level', 'branch', 'variable',
+                      'lower_bound', 'upper_bound', 'list_values', 'missing']
+        rows = [{k: r.get(k) for k in split_cols} for r in (state.node_master or [])]
+        version = (state.df_versions or {}).get('df_for_tree_key') or state.df_for_tree_key
+        digest = hashlib.sha1(json.dumps([version, state.df_col, rows], sort_keys=True, default=str).encode()).hexdigest()
+        cached = self._node_cache.get(digest)
+        if cached is not None:
+            self._node_cache.move_to_end(digest)
+            return cached.copy()
+
         mapper = pd.DataFrame(state.df_col)
         node_master = pd.DataFrame(state.node_master)
 
         _node_master, node_datasets = create_node_datasets(df_for_tree, mapper, node_master)
-        return node_datasets
+        self._node_cache[digest] = node_datasets
+        while len(self._node_cache) > self.NODE_CACHE_ENTRIES:
+            self._node_cache.popitem(last=False)
+        return node_datasets.copy()

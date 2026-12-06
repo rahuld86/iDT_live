@@ -11,7 +11,8 @@ import TreeAttributesDialog from "@/components/TreeAttributesDialog";
 import ExportDialog, { ExportMethod } from "@/components/ExportDialog";
 import LoadingSpinner from "@/components/LoadingSpinner";
 import { ColorConfig, TreeAttributes } from "@/types";
-import { apiService } from "@/services/api";
+import { apiService, errorMessage } from "@/services/api";
+import { generatePythonCode, generateSQLCode } from "@/lib/code-export";
 import { useToast } from "@/hooks/use-toast";
 import html2canvas from 'html2canvas';
 import {
@@ -47,6 +48,8 @@ const TreeVisualization = () => {
   const { toast } = useToast();
   const [zoom, setZoom] = useState(1);
   const treeRef = useRef<HTMLDivElement>(null);
+  // Node numbers seen in the last refresh (to keep collapse state across refreshes).
+  const knownNodesRef = useRef<Set<number>>(new Set());
   const [showColorSettings, setShowColorSettings] = useState(false);
   const [showTreeAttributes, setShowTreeAttributes] = useState(false);
   const [colorConfig, setColorConfig] = useState<ColorConfig>({
@@ -77,137 +80,25 @@ const TreeVisualization = () => {
   const [lastTouchDistance, setLastTouchDistance] = useState<number | null>(null);
   const [initialZoom, setInitialZoom] = useState<number>(1);
 
-  // Generate Python code from node rules
-  const generatePythonCode = (nodeMaster: NodeMasterData[]): string => {
-    if (nodeMaster.length === 0) return '';
-
-    // Sort nodes by level and node_number to ensure proper order
-    const sortedNodes = [...nodeMaster].sort((a, b) => {
-      if (a.level !== b.level) return a.level - b.level;
-      return a.node_number - b.node_number;
-    });
-
-    const childrenByParent = indexChildren(sortedNodes);
-
-    // Get all unique variables used in the tree
-    const variables = [...new Set(sortedNodes
-      .filter(node => node.variable !== 'Parent')
-      .map(node => node.variable))];
-
-    // Build the decision tree function
-    let pythonCode = `import pandas as pd
-import numpy as np
-
-def assign_node_number(row):
-    """
-    Decision Tree Node Assignment
-    Returns the node number for a given data row based on the decision tree rules.
-    
-    Parameters:
-    row (pandas.Series): Pandas row containing feature values
-    
-    Returns:
-    int: Node number where the data point ends up
-    """
-    
-    # Extract variables from row
-${variables.map(variable => `    ${variable.toLowerCase()} = row['${variable}']`).join('\n')}
-    
-`;
-
-    // Generate the tree structure recursively
-    const generateNodeLogic = (parentNodeNumber: number, indentLevel: number = 0): string => {
-      const children = childrenByParent.get(parentNodeNumber) || [];
-      
-      if (children.length === 0) return '';
-      
-      let logic = '';
-      const indent = '    '.repeat(indentLevel);
-      
-      for (const child of children) {
-        if (child.node_rule === 'Parent') continue;
-        
-        // Convert node_rule to Python condition
-        let condition = convertRuleToPython(child.node_rule, child.variable);
-        
-        if (child.leaf_flag) {
-          // This is a leaf node, return the node number
-          logic += `${indent}if ${condition}:\n`;
-          logic += `${indent}    return ${child.node_number}\n`;
-        } else {
-          // This is an internal node, continue with nested logic
-          logic += `${indent}if ${condition}:\n`;
-          logic += generateNodeLogic(child.node_number, indentLevel + 1);
-        }
-      }
-      
-      return logic;
-    };
-
-    // Start from root node (node 1)
-    pythonCode += generateNodeLogic(1, 0);
-    
-    pythonCode += `    
-    # Default value if no condition matches
-    return None
-
-# Example usage:
-if __name__ == "__main__":
-    import pandas as pd
-    
-    # Example data
-    data = pd.DataFrame({
-        'Glucose': [140, 180, 120],
-        'BMI': ['02. [20, 25)', '04. [30, 35)', '01. [0, 20)']
-    })
-    
-    # Apply the function to each row
-    data['node_number'] = data.apply(assign_node_number, axis=1)
-    print(data)
-`;
-
-    return pythonCode;
-  };
-
-  // Helper function to convert node rules to Python conditions
-  const convertRuleToPython = (rule: string, variable: string): string => {
-    if (!rule || rule === 'Parent') return 'True';
-    
-    let pythonRule = rule;
-    
-    // Handle missing value conditions
-    if (rule.includes('== np.nan') || rule.includes('== np.null')) {
-      pythonRule = rule.replace(/== np\.nan|== np\.null/g, 'pd.isnull(' + variable.toLowerCase() + ')');
+  /** Save text as a file. Small files use a data URL (no "insecure download"
+   *  prompt on plain-HTTP deployments); large ones a Blob (data URLs fail at a few MB). */
+  const downloadText = (content: string, filename: string, mime: string) => {
+    const link = document.createElement('a');
+    let objectUrl: string | null = null;
+    if (content.length < 1_000_000) {
+      link.href = `data:${mime};charset=utf-8,${encodeURIComponent(content)}`;
+    } else {
+      objectUrl = URL.createObjectURL(new Blob([content], { type: `${mime};charset=utf-8` }));
+      link.href = objectUrl;
     }
-    
-    // Handle 'in' conditions for categorical variables
-    if (rule.includes(' in [')) {
-      // Extract the list from the rule
-      const listMatch = rule.match(/ in \[(.*?)\]/);
-      if (listMatch) {
-        const listContent = listMatch[1];
-        pythonRule = rule.replace(/ in \[.*?\]/, ' in [' + listContent + ']');
-      }
-    }
-    
-    // Handle complex conditions with missing values
-    if (rule.includes('|') && rule.includes('np.nan')) {
-      // Split by | and handle each part
-      const parts = rule.split('|');
-      const processedParts = parts.map(part => {
-        let processedPart = part.trim();
-        if (processedPart.includes('np.nan')) {
-          processedPart = processedPart.replace(/== np\.nan/g, 'pd.isnull(' + variable.toLowerCase() + ')');
-        }
-        return processedPart;
-      });
-      pythonRule = processedParts.join(' or ');
-    }
-    
-    // Replace variable names with lowercase versions
-    pythonRule = pythonRule.replace(new RegExp('\\b' + variable + '\\b', 'g'), variable.toLowerCase());
-    
-    return pythonRule;
+    link.download = filename;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(() => {
+      document.body.removeChild(link);
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    }, 1000);
   };
 
   // Export Python code
@@ -232,166 +123,19 @@ if __name__ == "__main__":
       } catch (error) {
         toast({
           title: "Export Failed",
-          description: "Failed to upload Python code to S3. Please try again.",
+          description: errorMessage(error, "Failed to upload Python code to S3. Please try again."),
           variant: "destructive",
         });
       } finally {
         setIsExporting(false);
       }
     } else {
-      // Use data URL instead of blob to avoid HTTPS warnings
-      const dataUrl = `data:text/python;charset=utf-8,${encodeURIComponent(pythonCode)}`;
-      const link = document.createElement('a');
-      link.href = dataUrl;
-      link.download = filename;
-      link.style.display = 'none';
-      document.body.appendChild(link);
-      link.click();
-      setTimeout(() => {
-        document.body.removeChild(link);
-      }, 100);
+      downloadText(pythonCode, filename, 'text/python');
       toast({
         title: "Export Successful",
         description: "Python code has been exported successfully!",
       });
     }
-  };
-
-  // Generate SQL code from node rules
-  const generateSQLCode = (nodeMaster: NodeMasterData[]): string => {
-    if (nodeMaster.length === 0) return '';
-
-    // Sort nodes by level and node_number to ensure proper order
-    const sortedNodes = [...nodeMaster].sort((a, b) => {
-      if (a.level !== b.level) return a.level - b.level;
-      return a.node_number - b.node_number;
-    });
-
-    const childrenByParent = indexChildren(sortedNodes);
-
-    // Get all unique variables used in the tree
-    const variables = [...new Set(sortedNodes
-      .filter(node => node.variable !== 'Parent')
-      .map(node => node.variable))];
-
-    // Build the SQL CASE WHEN statement
-    let sqlCode = `-- Decision Tree SQL Predictor
--- Returns the node number for a given data row based on the decision tree rules.
--- 
--- Usage:
--- SELECT 
---   *,
---   CASE 
---     [CASE_LOGIC_HERE]
---   END AS node_number
--- FROM your_table;
-
-SELECT 
-  *,
-  CASE 
-`;
-
-    // Generate the tree structure recursively for SQL
-    const generateSQLNodeLogic = (parentNodeNumber: number, indentLevel: number = 1): string => {
-      const children = childrenByParent.get(parentNodeNumber) || [];
-      
-      if (children.length === 0) return '';
-      
-      let logic = '';
-      const indent = '    '.repeat(indentLevel);
-      
-      for (const child of children) {
-        if (child.node_rule === 'Parent') continue;
-        
-        // Convert node_rule to SQL condition
-        let condition = convertRuleToSQL(child.node_rule, child.variable);
-        
-        if (child.leaf_flag) {
-          // This is a leaf node, return the node number
-          logic += `${indent}WHEN ${condition} THEN ${child.node_number}\n`;
-        } else {
-          // This is an internal node, continue with nested logic
-          logic += `${indent}WHEN ${condition} THEN (\n`;
-          logic += generateSQLNodeLogic(child.node_number, indentLevel + 1);
-          logic += `${indent})\n`;
-        }
-      }
-      
-      return logic;
-    };
-
-    // Start from root node (node 1)
-    sqlCode += generateSQLNodeLogic(1, 1);
-    
-    sqlCode += `    ELSE NULL
-  END AS node_number
-FROM your_table;
-
--- Example with specific columns:
--- SELECT 
---   ${variables.join(', ')},
---   CASE 
-`;
-
-    // Add example with specific columns
-    sqlCode += generateSQLNodeLogic(1, 1);
-    
-    sqlCode += `    ELSE NULL
-  END AS node_number
-FROM your_table;
-`;
-
-    return sqlCode;
-  };
-
-  // Helper function to convert node rules to SQL conditions
-  const convertRuleToSQL = (rule: string, variable: string): string => {
-    if (!rule || rule === 'Parent') return '1=1';
-    
-    let sqlRule = rule;
-    
-    // Handle missing value conditions
-    if (rule.includes('== np.nan') || rule.includes('== np.null')) {
-      sqlRule = rule.replace(/== np\.nan|== np\.null/g, 'IS NULL');
-    }
-    
-    // Handle 'in' conditions for categorical variables
-    if (rule.includes(' in [')) {
-      // Extract the list from the rule and convert to SQL IN clause
-      const listMatch = rule.match(/ in \[(.*?)\]/);
-      if (listMatch) {
-        const listContent = listMatch[1];
-        sqlRule = rule.replace(/ in \[.*?\]/, ' IN (' + listContent + ')');
-      }
-    }
-    
-    // Handle complex conditions with missing values
-    if (rule.includes('|') && rule.includes('np.nan')) {
-      // Split by | and handle each part
-      const parts = rule.split('|');
-      const processedParts = parts.map(part => {
-        let processedPart = part.trim();
-        if (processedPart.includes('np.nan')) {
-          processedPart = processedPart.replace(/== np\.nan/g, 'IS NULL');
-        }
-        return processedPart;
-      });
-      sqlRule = processedParts.join(' OR ');
-    }
-    
-    // Replace variable names with column names (keep original case for SQL)
-    sqlRule = sqlRule.replace(new RegExp('\\b' + variable + '\\b', 'g'), `"${variable}"`);
-    
-    // Handle string comparisons - add quotes around string values
-    sqlRule = sqlRule.replace(/([^=<>!]+)\s*([=<>!]+)\s*([^0-9\s\-\.]+)/g, (match, left, operator, right) => {
-      // If right side is not a number, treat it as a string
-      if (!/^\d+\.?\d*$/.test(right.trim()) && !right.includes("'")) {
-        return `${left} ${operator} '${right.trim()}'`;
-      }
-      return match;
-    });
-    
-    return sqlRule;
   };
 
   // Export SQL code
@@ -416,24 +160,14 @@ FROM your_table;
       } catch (error) {
         toast({
           title: "Export Failed",
-          description: "Failed to upload SQL code to S3. Please try again.",
+          description: errorMessage(error, "Failed to upload SQL code to S3. Please try again."),
           variant: "destructive",
         });
       } finally {
         setIsExporting(false);
       }
     } else {
-      // Use data URL instead of blob to avoid HTTPS warnings
-      const dataUrl = `data:text/sql;charset=utf-8,${encodeURIComponent(sqlCode)}`;
-      const link = document.createElement('a');
-      link.href = dataUrl;
-      link.download = filename;
-      link.style.display = 'none';
-      document.body.appendChild(link);
-      link.click();
-      setTimeout(() => {
-        document.body.removeChild(link);
-      }, 100);
+      downloadText(sqlCode, filename, 'text/sql');
       toast({
         title: "Export Successful",
         description: "SQL code has been exported successfully!",
@@ -521,24 +255,14 @@ FROM your_table;
       } catch (error) {
         toast({
           title: "Export Failed",
-          description: "Failed to upload node report to S3. Please try again.",
+          description: errorMessage(error, "Failed to upload node report to S3. Please try again."),
           variant: "destructive",
         });
       } finally {
         setIsExporting(false);
       }
     } else {
-      // Use data URL instead of blob to avoid HTTPS warnings
-      const dataUrl = `data:text/csv;charset=utf-8,${encodeURIComponent(csvContent)}`;
-      const link = document.createElement('a');
-      link.href = dataUrl;
-      link.download = filename;
-      link.style.display = 'none';
-      document.body.appendChild(link);
-      link.click();
-      setTimeout(() => {
-        document.body.removeChild(link);
-      }, 100);
+      downloadText(csvContent, filename, 'text/csv');
       toast({
         title: "Export Successful",
         description: "Node report has been exported successfully!",
@@ -553,10 +277,12 @@ FROM your_table;
       setIsLoading(true);
       const response = await apiService.getTreeData();
       setNodeMaster(response.node_master);
-      
-      // Expand all nodes by default to show the complete tree
-      const allNodeNumbers = response.node_master.map(node => node.node_number);
-      setExpandedNodes(new Set(allNodeNumbers));
+
+      // New nodes start expanded; nodes the user collapsed stay collapsed.
+      const allNodeNumbers: number[] = response.node_master.map(node => node.node_number);
+      const known = knownNodesRef.current;
+      setExpandedNodes(prev => new Set(allNodeNumbers.filter(n => !known.has(n) || prev.has(n))));
+      knownNodesRef.current = new Set(allNodeNumbers);
     } catch (error) {
       console.error('Error fetching tree data:', error);
       toast({
@@ -639,7 +365,7 @@ FROM your_table;
   const handleResetZoom = () => setZoom(1);
 
   // Calculate distance between two touch points
-  const getTouchDistance = (touches: TouchList): number => {
+  const getTouchDistance = (touches: React.TouchList | TouchList): number => {
     if (touches.length < 2) return 0;
     const touch1 = touches[0];
     const touch2 = touches[1];
@@ -736,6 +462,7 @@ FROM your_table;
           description: "Tree visualization not found. Please try again.",
           variant: "destructive",
         });
+        setIsExporting(false);
         return;
       }
 
@@ -752,18 +479,36 @@ FROM your_table;
       tempContainer.appendChild(clonedSvg);
       document.body.appendChild(tempContainer);
 
-      // Use html2canvas to capture the SVG
-      const canvas = await html2canvas(tempContainer, {
-        backgroundColor: 'white',
-        scale: 2, // Higher resolution
-        useCORS: true,
-        allowTaint: true,
-        width: tempContainer.offsetWidth,
-        height: tempContainer.offsetHeight,
-      });
-
-      // Clean up the temporary container
-      document.body.removeChild(tempContainer);
+      // Browsers refuse canvases beyond ~16k px per side / ~100M px in total
+      // (less on Safari), so lower the resolution for very large trees.
+      const width = tempContainer.offsetWidth;
+      const height = tempContainer.offsetHeight;
+      const MAX_SIDE = 16000;
+      const MAX_AREA = 60_000_000;
+      const scale = Math.min(2, MAX_SIDE / width, MAX_SIDE / height, Math.sqrt(MAX_AREA / (width * height)));
+      if (scale < 0.25) {
+        document.body.removeChild(tempContainer);
+        toast({
+          title: "Tree Too Large",
+          description: "The tree is too large for a single image. Collapse some branches, or use the node report / code exports.",
+          variant: "destructive",
+        });
+        setIsExporting(false);
+        return;
+      }
+      let canvas: HTMLCanvasElement;
+      try {
+        canvas = await html2canvas(tempContainer, {
+          backgroundColor: 'white',
+          scale,
+          useCORS: true,
+          allowTaint: true,
+          width,
+          height,
+        });
+      } finally {
+        document.body.removeChild(tempContainer);
+      }
 
       // Convert canvas to blob
       canvas.toBlob(async (blob) => {
@@ -815,17 +560,18 @@ FROM your_table;
             }
           }
           
-          // Download locally - use data URL to avoid HTTPS warnings
-          const imageDataUrl = canvas.toDataURL('image/jpeg', 0.9);
+          // Download locally (object URL: data URLs of large images fail)
+          const objectUrl = URL.createObjectURL(blob);
           const link = document.createElement('a');
-          link.href = imageDataUrl;
+          link.href = objectUrl;
           link.download = filename;
           link.style.display = 'none';
           document.body.appendChild(link);
           link.click();
           setTimeout(() => {
             document.body.removeChild(link);
-          }, 100);
+            URL.revokeObjectURL(objectUrl);
+          }, 1000);
           toast({
             title: "Snapshot Saved",
             description: `Decision tree saved as ${filename}`,
@@ -845,9 +591,10 @@ FROM your_table;
       console.error('Error creating snapshot:', error);
       toast({
         title: "Error",
-        description: "Failed to create snapshot. Please try again.",
+        description: errorMessage(error, "Failed to create snapshot. Please try again."),
         variant: "destructive",
       });
+      setIsExporting(false);
     }
   };
 
@@ -913,17 +660,7 @@ FROM your_table;
       }
       
       // Fallback for unsupported browsers - traditional download
-      // Use data URL instead of blob URL to avoid HTTPS warnings on HTTP pages
-      const dataUrl = `data:application/json;charset=utf-8,${encodeURIComponent(treeJson)}`;
-      const link = document.createElement('a');
-      link.href = dataUrl;
-      link.download = filename;
-      link.style.display = 'none';
-      document.body.appendChild(link);
-      link.click();
-      setTimeout(() => {
-        document.body.removeChild(link);
-      }, 100);
+      downloadText(treeJson, filename, 'application/json');
       
       toast({
         title: "Success",
@@ -934,7 +671,7 @@ FROM your_table;
       console.error('Error saving tree:', error);
       toast({
         title: "Error",
-        description: "Failed to save tree. Please try again.",
+        description: errorMessage(error, "Failed to save tree. Please try again."),
         variant: "destructive",
       });
     } finally {

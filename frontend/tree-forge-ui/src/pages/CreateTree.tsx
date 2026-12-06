@@ -31,6 +31,7 @@ const CreateTree = () => {
   const [currentStep, setCurrentStep] = useState<CreateTreeStep>("upload");
   const [selectedTarget, setSelectedTarget] = useState("");
   const [selectedRegressionFlag, setSelectedRegressionFlag] = useState<number>(0);
+  const [eventValue, setEventValue] = useState<string | null>(null);
   const [dataTypes, setDataTypes] = useState<Record<string, string>>({});
   const [dropReasons, setDropReasons] = useState<Record<string, string>>({});
   const [uploadedData, setUploadedData] = useState<DataPreviewData | null>(null);
@@ -215,17 +216,20 @@ const CreateTree = () => {
       // Call /api/setTarget when moving to data types step
       setIsLoading(true);
       try {
-        await apiService.setTarget(selectedTarget, selectedRegressionFlag);
-        
+        const result = await apiService.setTarget(selectedTarget, selectedRegressionFlag,
+          selectedRegressionFlag === 0 ? eventValue : null);
+        const rate = typeof result.event_rate === 'number'
+          ? ` Event rate: ${(result.event_rate * 100).toFixed(2)}%.` : '';
         toast({
           title: "Target Variable Set",
-          description: `Target variable "${selectedTarget}" has been configured successfully.`,
+          description: `Target variable "${selectedTarget}" has been configured.${rate}` +
+            (result.warnings?.length ? ` ${result.warnings.join(' ')}` : ''),
         });
       } catch (error) {
         console.error('Error setting target variable:', error);
         toast({
           title: "Error Setting Target",
-          description: "Failed to set target variable. Please try again.",
+          description: errorMessage(error, "Failed to set target variable. Please try again."),
           variant: "destructive",
         });
         return;
@@ -279,7 +283,8 @@ const CreateTree = () => {
         
         toast({
           title: "Data Types Saved",
-          description: "Variable types have been configured successfully.",
+          description: "Variable types have been configured successfully." +
+            (result.warnings?.length ? ` ${result.warnings.join(' ')}` : ''),
         });
         
         setCurrentStep("attributes");
@@ -525,6 +530,8 @@ const CreateTree = () => {
                 onTargetChange={handleTargetChange}
                 selectedRegressionFlag={selectedRegressionFlag}
                 onRegressionFlagChange={handleRegressionFlagChange}
+                eventValue={eventValue}
+                onEventValueChange={setEventValue}
                 sampleData={uploadedData.sampleData}
               />
             ) : (

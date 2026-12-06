@@ -172,10 +172,7 @@ const DataTypesDefinition = ({
         {/* Select All */}
         <div className="mb-3 flex items-center gap-2 p-2 border-b">
           <Checkbox
-            checked={allSelected}
-            ref={(el) => {
-              if (el) el.indeterminate = someSelected;
-            }}
+            checked={allSelected ? true : someSelected ? 'indeterminate' : false}
             onCheckedChange={handleSelectAll}
           />
           <Label className="text-sm font-medium cursor-pointer">
@@ -221,7 +218,8 @@ const DataTypesDefinition = ({
                 >
                   <Checkbox
                     checked={isSelected}
-                    readOnly
+                    tabIndex={-1}
+                    aria-hidden
                     className="pointer-events-none"
                   />
                   <Label

@@ -29,7 +29,7 @@ proc_name = 'decision-tree-api'
 # Server mechanics
 daemon = False
 pidfile = None
-umask = 0
+umask = 0o027  # files created by the app are not writable/readable by other users
 user = None
 group = None
 tmp_upload_dir = None

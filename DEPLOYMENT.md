@@ -472,7 +472,7 @@ sudo nano /etc/nginx/sites-available/decision-tree
 
 - `server_name _;` works for IP-only access. Set it to `bosco.example.com` once you have DNS.
 - `root /var/www/decision-tree;` and `proxy_pass http://127.0.0.1:5000;` (no trailing slash, so the `/api` prefix is kept, which Flask expects).
-- The template already sets 300 s proxy timeouts (they match `GUNICORN_TIMEOUT`) and `client_max_body_size 0` (no upload cap).
+- The template already sets 300 s proxy timeouts (they match `GUNICORN_TIMEOUT`) and `client_max_body_size 1024m` (keep it equal to `MAX_UPLOAD_MB` in `.env`).
 
 Enable it, and **remove Ubuntu's default site**. Both sites declare
 `listen 80 default_server`, so `nginx -t` fails if both are enabled:
@@ -552,7 +552,7 @@ server block.
    ```
    Add `kms:Decrypt`/`kms:GenerateDataKey` if the bucket uses SSE-KMS.
 2. EC2 → instance → *Actions → Security → Modify IAM role* → attach it.
-3. In `.env`, set `AWS_REGION` to the bucket's region, keep the `AWS_ACCESS_KEY_ID/SECRET` lines **commented** (boto3 then uses the role), and restart the service.
+3. In `.env`, set `AWS_REGION` to the bucket's region, keep the `AWS_ACCESS_KEY_ID/SECRET` lines **commented** (boto3 then uses the role), set `S3_ALLOWED_PREFIXES='s3://YOUR_BUCKET/bosco/'` (users can only read and write S3 under these prefixes; S3 is refused when it is empty), and restart the service.
 4. Test from the instance: `aws s3 ls s3://YOUR_BUCKET/bosco/` (install with `sudo snap install aws-cli --classic`).
 
 ---
@@ -686,6 +686,54 @@ rm -rf ~/project_iDT_2/backend/uploads
 **Rollback:** as in step 14: `git checkout $(cat ~/last-good-commit.txt)`, then rerun the backend and frontend commands above.
 
 ---
+
+### 14.3 Deploying the audit-fix update (December 2026)
+
+This release fixes the issues found in the code audit. It needs **three new
+`.env` settings** and one nginx change; there are no new Python or npm packages
+for production (test-only packages moved to `requirements-dev.txt`).
+
+**1. On your PC: commit and push** (as in 14.2).
+
+**2. On the instance: update `.env`** (`nano ~/project_iDT_2/backend/.env`) and add:
+
+```bash
+S3_ALLOWED_PREFIXES='s3://YOUR_BUCKET/bosco/'   # where users may import/export; empty = S3 off
+MAX_UPLOAD_MB=1024                             # largest upload / URL download
+CORS_ORIGINS=''                                # leave empty behind nginx ("*" is no longer accepted)
+```
+
+Optional: `LOGIN_MAX_FAILURES=10` (failed logins per user and address before a
+15-minute lockout). `ALLOW_LOCAL_PATHS` must stay unset/false in production.
+The app now **refuses to start** if `JWT_SECRET_KEY` is missing, shorter than
+16 characters or the old placeholder; run `./setup_user_password.sh USER` if so.
+Users with bcrypt (`$2b$...`) hashes cannot log in (they never could); reset
+them with `./setup_user_password.sh USER --reset`.
+
+**3. Update nginx's upload limit** to match `MAX_UPLOAD_MB`:
+
+```bash
+sudo sed -i 's/client_max_body_size 0;/client_max_body_size 1024m;/' /etc/nginx/sites-available/decision-tree
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+**4. Pull and deploy the backend and frontend** exactly as in 14.2 step 2.
+
+**5. Tighten file permissions created by the old `umask = 0`:**
+
+```bash
+chmod -R o-rwx ~/project_iDT_2/backend/df_store
+```
+
+**What changes for users**
+
+- *Find Split*, *Auto train*, *Force/Edit split* and *Paste* on a node that already has a subtree ask for confirmation, replace the subtree in one step (a failed action leaves the tree unchanged), and offer **Undo** in the notification.
+- Manual splits are rejected if a value would land in no branch or in two branches.
+- The target step checks the whole file: a Yes/No target is suggested as classification, the user picks which value is the event, a target with more than 2 values cannot be used for classification, text cannot be used for regression, and rows without a target are left out (with a notice).
+- Auto-build tries the next-best variables when the best one cannot be split, and very rare categories are pooled so high-cardinality columns no longer look artificially strong.
+- Exported Python and SQL code is valid and gives the same node as the app for every row.
+- An expired login returns to the sign-in page; two simultaneous actions on the same workspace no longer overwrite each other (the second waits, or gets "still running").
+- Server errors show a short reference code; the details are in `journalctl -u decision-tree-api`.
 
 ## 15. Operations cheat sheet
 

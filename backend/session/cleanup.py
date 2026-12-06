@@ -15,6 +15,8 @@ immediately after a first deletes nothing new).
 
 from __future__ import annotations
 
+from typing import Optional
+
 from .dataframe_store import DataFrameStore
 from .store_redis import SessionStore
 
@@ -32,9 +34,15 @@ class SessionCleanup:
         removed via :meth:`DataFrameStore.delete_dataframe`.
     """
 
-    def __init__(self, session_store: SessionStore, dataframe_store: DataFrameStore) -> None:
+    # Files younger than this are never removed: a first upload writes its file
+    # moments before the session record exists.
+    GRACE_SECONDS = 600
+
+    def __init__(self, session_store: SessionStore, dataframe_store: DataFrameStore,
+                 grace_seconds: Optional[float] = None) -> None:
         self._session_store = session_store
         self._dataframe_store = dataframe_store
+        self._grace = self.GRACE_SECONDS if grace_seconds is None else grace_seconds
 
     @staticmethod
     def _session_id_of(key: str) -> str:
@@ -59,6 +67,9 @@ class SessionCleanup:
         for key in self._dataframe_store.all_keys():
             session_id = self._session_id_of(key)
             if not self._session_store.exists(session_id):
+                age = self._dataframe_store.age_seconds(key)
+                if age is not None and age < self._grace:
+                    continue
                 self._dataframe_store.delete_dataframe(key)
                 deleted += 1
         return deleted

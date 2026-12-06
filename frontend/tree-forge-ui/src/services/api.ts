@@ -60,6 +60,16 @@ export interface UploadResponseWithRenames extends UploadResponse {
   column_renames?: Record<string, string>;
 }
 
+export interface TargetInfo {
+  distinct_count: number;
+  missing_count: number;
+  is_numeric: boolean;
+  values: string[];
+  /** 0 = binary classification, 1 = regression, null = neither fits */
+  suggested_type: 0 | 1 | null;
+  suggested_event: string | null;
+}
+
 export interface VariableInfo {
   var_type: 'numerical' | 'categorical';
   missing_count: number;
@@ -75,6 +85,18 @@ class ApiService {
 
   private clearAuth(): void {
     authService.logout();
+  }
+
+  /** Expired / invalid login: clear it and go back to the sign-in page. */
+  private handleUnauthorized(endpoint: string): never {
+    if (endpoint.includes('/login')) {
+      throw new Error('Invalid username or password');
+    }
+    this.clearAuth();
+    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+      window.location.assign('/?expired=1');
+    }
+    throw new Error('Your session has expired. Please sign in again.');
   }
 
   // Make makeRequest public so authService can use it
@@ -117,13 +139,7 @@ class ApiService {
 
       // Handle 401 Unauthorized - token invalid or expired
       if (response.status === 401) {
-        // Clear token and redirect to login
-        this.clearAuth();
-        // Only redirect if not already on login page
-        if (typeof window !== 'undefined' && !window.location.pathname.includes('/')) {
-          window.location.href = '/';
-        }
-        throw new Error('Unauthorized - please login again');
+        this.handleUnauthorized(endpoint);
       }
 
       if (!response.ok) {
@@ -180,11 +196,7 @@ class ApiService {
       
       // Handle 401 Unauthorized
       if (response.status === 401) {
-        this.clearAuth();
-        if (typeof window !== 'undefined' && !window.location.pathname.includes('/')) {
-          window.location.href = '/';
-        }
-        throw new Error('Unauthorized - please login again');
+        this.handleUnauthorized("/upload");
       }
       
       if (!response.ok) {
@@ -208,10 +220,18 @@ class ApiService {
     }
   }
 
-  async setTarget(target: string, regressionFlag: number = 0): Promise<{ message: string }> {
-    return this.makeRequest<{ message: string }>('/setTarget', {
+  async setTarget(target: string, regressionFlag: number = 0, eventValue?: string | null): Promise<{ message: string; warnings?: string[]; event_rate?: number }> {
+    return this.makeRequest<{ message: string; warnings?: string[]; event_rate?: number }>('/setTarget', {
       method: 'POST',
-      body: JSON.stringify({ target, regression_flag: regressionFlag }),
+      body: JSON.stringify({ target, regression_flag: regressionFlag, event_value: eventValue ?? null }),
+    });
+  }
+
+  /** Facts about a candidate target across the whole file. */
+  async targetInfo(target: string): Promise<TargetInfo> {
+    return this.makeRequest<TargetInfo>('/targetInfo', {
+      method: 'POST',
+      body: JSON.stringify({ target }),
     });
   }
 
@@ -234,8 +254,8 @@ class ApiService {
     });
   }
 
-  async keepVariables(variables: Record<string, string>): Promise<{ columnsList: string[] }> {
-    return this.makeRequest<{ columnsList: string[] }>('/keepVar', {
+  async keepVariables(variables: Record<string, string>): Promise<{ columnsList: string[]; warnings?: string[] }> {
+    return this.makeRequest<{ columnsList: string[]; warnings?: string[] }>('/keepVar', {
       method: 'POST',
       body: JSON.stringify(variables),
     });
@@ -281,6 +301,7 @@ class ApiService {
     });
   }
 
+  /** Replaces any existing subtree of the node in the same request. */
   async autoTrainSubTree(nodeNumber: number): Promise<{ node_master: any }> {
     return this.makeRequest<{ node_master: any }>('/autoTrainSubTree', {
       method: 'POST',
@@ -288,13 +309,22 @@ class ApiService {
     });
   }
 
-  async findSplit(nodeNumber: number): Promise<{ node_master: any }> {
+  async findSplit(nodeNumber: number, replace = false): Promise<{ node_master: any }> {
     return this.makeRequest<{ node_master: any }>('/findSplit', {
       method: 'POST',
-      body: JSON.stringify({ node_number: nodeNumber }),
+      body: JSON.stringify({ node_number: nodeNumber, replace }),
     });
   }
 
+  /** Put back an earlier version of the tree (Undo). */
+  async restoreTree(nodeMaster: unknown[]): Promise<{ node_master: any }> {
+    return this.makeRequest<{ node_master: any }>('/restoreTree', {
+      method: 'POST',
+      body: JSON.stringify({ node_master: nodeMaster }),
+    });
+  }
+
+  /** Replaces toNode's subtree with a copy of fromNode's (one request; safe on ancestors). */
   async copyNode(fromNode: number, toNode: number): Promise<{ node_master: any }> {
     return this.makeRequest<{ node_master: any }>('/copyNode', {
       method: 'POST',
@@ -302,8 +332,8 @@ class ApiService {
     });
   }
 
-  async findVar(nodeNumber: number): Promise<{ top_vars: Array<{ variable: string; iv: number }> }> {
-    return this.makeRequest<{ top_vars: Array<{ variable: string; iv: number }> }>('/findVar', {
+  async findVar(nodeNumber: number): Promise<{ top_vars: Array<{ variable: string; iv?: number; rmse?: number }> }> {
+    return this.makeRequest<{ top_vars: Array<{ variable: string; iv?: number; rmse?: number }> }>('/findVar', {
       method: 'POST',
       body: JSON.stringify({ node_number: nodeNumber }),
     });
@@ -363,13 +393,16 @@ class ApiService {
     });
   }
 
-  async addNode(nodeNumber: number, variable: string, splits: Array<{ lower_bound: number | null; upper_bound: number | null; list_values?: string | string[]; missing?: number }>): Promise<{ success: boolean; message: string }> {
+  /** Split a node. With replace, an existing subtree is replaced in the same request,
+   *  so a rejected split leaves the tree unchanged. */
+  async addNode(nodeNumber: number, variable: string, splits: Array<{ lower_bound: number | null; upper_bound: number | null; list_values?: string | string[]; missing?: number }>, replace = true): Promise<{ success: boolean; message: string }> {
     return this.makeRequest<{ success: boolean; message: string }>('/addNode', {
       method: 'POST',
-      body: JSON.stringify({ 
-        node_number: nodeNumber, 
+      body: JSON.stringify({
+        node_number: nodeNumber,
         variable_name: variable,
-        splits: splits
+        splits: splits,
+        replace,
       }),
     });
   }
@@ -530,11 +563,7 @@ class ApiService {
       
       // Handle 401 Unauthorized
       if (response.status === 401) {
-        this.clearAuth();
-        if (typeof window !== 'undefined' && !window.location.pathname.includes('/')) {
-          window.location.href = '/';
-        }
-        throw new Error('Unauthorized - please login again');
+        this.handleUnauthorized("/uploadFileToS3");
       }
       
       if (!response.ok) {
