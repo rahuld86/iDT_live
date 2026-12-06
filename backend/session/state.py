@@ -45,6 +45,9 @@ class SessionState:
     node_master: Optional[list[dict]] = None  # the tree (df_to_json_safe output)
     X_col: Optional[list[str]] = None         # feature column names
     column_renames: Optional[dict] = None     # original -> renamed (reserved names)
+    # key field -> write version. Per-worker caches key on it so a frame rewritten
+    # by one gunicorn worker is never served stale by another.
+    df_versions: Optional[dict] = None
 
     # --- pointers to heavy DataFrames in DataFrameStore (NOT the data) ---
     df_key: Optional[str] = None              # raw uploaded df

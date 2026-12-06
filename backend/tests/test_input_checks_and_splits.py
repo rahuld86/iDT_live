@@ -286,3 +286,22 @@ def test_gini_and_unique_var_and_branch_limit():
 
 def test_branch_strings_distinguish_deep_levels():
     assert util.branch_str(1.111111) != util.branch_str(1.11111)
+
+
+def test_new_upload_is_not_served_stale_by_another_worker(tmp_path):
+    """Two gunicorn workers share Redis and disk but have separate caches."""
+    redis = fakeredis.FakeRedis(decode_responses=True)
+    df_store = LocalDiskDataFrameStore(base_dir=str(tmp_path / "dfstore"))
+    worker_a = SessionManager(SessionStore(client=redis), df_store, DataFrameCache(max_bytes=1 << 26))
+    worker_b = SessionManager(SessionStore(client=redis), df_store, DataFrameCache(max_bytes=1 << 26))
+    sid = "user:stale"
+
+    state = worker_a.resolve(sid)
+    state.df_key = worker_a.set_dataframe(sid, state, "df", pd.DataFrame({"Outcome": [0, 1]}))
+    worker_a.persist(sid, state)
+    assert list(worker_b.active_df(worker_b.resolve(sid)).columns) == ["Outcome"]  # B caches it
+
+    state = worker_a.resolve(sid)
+    state.df_key = worker_a.set_dataframe(sid, state, "df", pd.DataFrame({"Outcome1": [1, 0]}))
+    worker_a.persist(sid, state)
+    assert list(worker_b.active_df(worker_b.resolve(sid)).columns) == ["Outcome1"]

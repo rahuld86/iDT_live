@@ -14,6 +14,7 @@ pass fakes (e.g. a ``fakeredis``-backed ``SessionStore`` and a temp-dir
 
 from __future__ import annotations
 
+import uuid
 from typing import Optional
 
 import pandas as pd
@@ -43,6 +44,10 @@ class SessionDataExpired(Exception):
     :class:`SessionState` has already been cleared (set to ``None``) so a caller
     that persists the state will drop the stale key.
     """
+
+
+def _cache_key(key: str, version: Optional[str]) -> str:
+    return f"{key}#{version}" if version else key
 
 
 class SessionManager:
@@ -130,7 +135,7 @@ class SessionManager:
             return None
         try:
             return self._cache.get(
-                key,
+                _cache_key(key, (state.df_versions or {}).get(key_field)),
                 loader=lambda: self._dataframe_store.load_dataframe(key),
             )
         except KeyError as exc:
@@ -179,12 +184,17 @@ class SessionManager:
         key = self._dataframe_store.save_dataframe(session_id, name, df)
 
         key_field = _NAME_TO_KEY_FIELD.get(name)
+        version = None
         if key_field is not None:
             setattr(state, key_field, key)
+            # The store key is stable ("{sid}/{name}"), but each gunicorn worker has
+            # its own cache. A fresh version (persisted in Redis with the state)
+            # makes every other worker miss and reload the new file instead of
+            # serving the frame it cached before this write.
+            version = uuid.uuid4().hex[:16]
+            state.df_versions = {**(state.df_versions or {}), key_field: version}
 
-        # Update the cache so a subsequent hydration is a hit; ``put`` overwrites
-        # any stale entry for this key (important when the same key is rewritten).
-        self._cache.put(key, df)
+        self._cache.put(_cache_key(key, version), df)
         return key
 
     # ------------------------------------------------------------------ #
