@@ -28,6 +28,109 @@ def is_na_like(value):
     except Exception:
         return False
 
+# Branch ids encode one decimal digit per level, so a node can have at most 9
+# children and branch strings need enough precision for deep trees.
+MAX_BRANCHES_LIMIT = 9
+MAX_DEPTH_LIMIT = 12
+
+
+class NoEligibleVariable(Exception):
+    """No variable is left to split on (e.g. unique_var excluded all of them)."""
+
+
+def branch_str(value):
+    """String form of a branch id used for prefix (subtree) matching."""
+    return format(float(value), '.15g')
+
+
+def fmt_num(value):
+    return format(float(value), '.10g')
+
+
+def interval_label(lower, upper):
+    return f"({fmt_num(lower)}, {fmt_num(upper)}]"
+
+
+def as_value_list(values):
+    """Normalize categorical list_values (list, array, scalar, None) to a list."""
+    if values is None:
+        return []
+    if isinstance(values, (list, tuple, set)):
+        return list(values)
+    if isinstance(values, (np.ndarray, pd.Series)):
+        return list(np.asarray(values).ravel().tolist())
+    if isinstance(values, str):
+        return [] if values in ('', 'Missing', 'Parent') else [values]
+    if is_na_like(values):
+        return []
+    return [values]
+
+
+def is_missing_only(lower, upper):
+    """A split row without bounds holds only the missing values."""
+    return is_na_like(lower) or is_na_like(upper)
+
+
+def compute_splits(node_sp, df, mapper):
+    """Return ``[(mask, node_rule, node_branch, list_values), ...]`` for each split row.
+
+    Single source of truth for how a split definition (``df`` rows with
+    variable / lower_bound / upper_bound / missing / list_values) partitions the
+    parent's records. Used when adding nodes, evaluating candidate splits and
+    rederiving node datasets, so all three always agree.
+
+    Numerical rows: the first bounded row is ``<= upper``, the last is
+    ``> lower`` (open-ended so unseen values still land somewhere) and the rest
+    are ``(lower, upper]``. A row without bounds is the separate missing node.
+    """
+    rows = df.reset_index(drop=True)
+    missing_only = [is_missing_only(rows['lower_bound'].iloc[i], rows['upper_bound'].iloc[i])
+                    for i in range(len(rows))]
+    bounded = [i for i, m in enumerate(missing_only) if not m]
+    first = bounded[0] if bounded else None
+    last = bounded[-1] if bounded else None
+
+    results = []
+    for i in range(len(rows)):
+        variable = rows['variable'].iloc[i]
+        lower = rows['lower_bound'].iloc[i]
+        upper = rows['upper_bound'].iloc[i]
+        missing = int(rows['missing'].iloc[i]) if not is_na_like(rows['missing'].iloc[i]) else 0
+        var_type = extract_dtype(variable, mapper)
+        column = node_sp[variable]
+
+        if missing_only[i]:
+            mask = column.isna()
+            results.append((mask, f"{variable} == np.nan", " == np.nan",
+                            'Missing' if var_type == 'numerical' else []))
+            continue
+
+        if var_type == 'numerical':
+            lower, upper = float(lower), float(upper)
+            if i == first:
+                mask = column <= upper
+                rule, branch = f"{variable} <= {upper}", f" <= {upper}"
+            elif i == last:
+                mask = column > lower
+                rule, branch = f"{variable} > {lower}", f" > {lower}"
+            else:
+                mask = (column > lower) & (column <= upper)
+                rule = f"{variable} > {lower} and {variable} <= {upper}"
+                branch = f"({lower}, {upper}]"
+            label = interval_label(lower, upper)
+        else:
+            label = as_value_list(rows['list_values'].iloc[i])
+            mask = column.isin(label)
+            rule, branch = f"{variable} in {label}", f" in {label}"
+
+        if missing == 1:
+            mask = mask | column.isna()
+            rule = f"({rule}) | ({variable} == np.nan)"
+            branch = f"{branch} | == np.nan"
+        results.append((mask, rule, branch, label))
+    return results
+
+
 def init_setup(input_path, event_flag, max_depth, min_node_split, min_leaf_size, max_branches):
     dataset = input_path
     X_col = dataset.drop([event_flag], axis=1).columns
@@ -214,11 +317,10 @@ def calc_iv(node_number, node_datasets, X_col, event_flag, mapper, var_list):
         print("ERROR: df_iv is empty - no variables were processed!")
         raise ValueError("No variables available for IV calculation")
     
-    extract_index = 0
-    top_iv = df_iv.iloc[extract_index].variable
-    while top_iv in var_list:
-        extract_index = extract_index + 1
-        top_iv = df_iv.iloc[extract_index].variable
+    eligible = df_iv[~df_iv['variable'].isin(list(var_list))]
+    if eligible.empty:
+        raise NoEligibleVariable("Every variable has already been used in this branch")
+    top_iv = eligible.iloc[0].variable
     if extract_dtype(top_iv, mapper) == 'numerical':
         iv_calc, df_bins, track = add_bins(X, y, top_iv)
         df_bins["list_values"] = df_bins["bins"]
@@ -294,11 +396,10 @@ def calc_iv_regression(node_number, node_datasets, X_col, event_flag, mapper, va
         print("ERROR: df_iv is empty - no variables were processed!")
         raise ValueError("No variables available for IV calculation")
     
-    extract_index = 0
-    top_iv = df_iv.iloc[extract_index].variable
-    while top_iv in var_list:
-        extract_index = extract_index + 1
-        top_iv = df_iv.iloc[extract_index].variable
+    eligible = df_iv[~df_iv['variable'].isin(list(var_list))]
+    if eligible.empty:
+        raise NoEligibleVariable("Every variable has already been used in this branch")
+    top_iv = eligible.iloc[0].variable
     if extract_dtype(top_iv, mapper) == 'numerical':
         rmse, df_bins, track, raw_data = add_bins_regression(X, y, top_iv)
         df_bins["list_values"] = df_bins["bins"]
@@ -379,8 +480,14 @@ def check_conditions(df, min_leaf_size, max_branches, monotonic):
             df_count = df_small.groupby('group', as_index='False').agg({'count':"sum", 'sum':"sum"})
             df_count['average']=df_count['sum']/df_count['count']
             df_count = df_count.sort_values('group')
-            is_increasing = df_count['average'].is_monotonic_increasing
-            is_decreasing = df_count['average'].is_monotonic_decreasing
+            # Rank ordering is judged on the real bins only: a group made up of just
+            # the Missing bin has no position on the variable's scale.
+            non_missing = df_small[df_small['bins'].astype(str) != 'Missing']
+            df_mono = non_missing.groupby('group').agg({'count': "sum", 'sum': "sum"}).sort_index()
+            df_mono = df_mono[df_mono['count'] > 0]
+            rates = df_mono['sum'] / df_mono['count']
+            is_increasing = rates.is_monotonic_increasing
+            is_decreasing = rates.is_monotonic_decreasing
             if df_count['count'].min() >= min_leaf_size:
                 leaf_valid = 1
             else:
@@ -416,6 +523,17 @@ def calc_entropy(df):
     df_best = df[df['scenario'] == best_scenario]
     return df_best
 
+def calc_gini(df):
+    """Pick the scenario with the lowest weighted Gini impurity."""
+    grouped = df.groupby(['scenario', 'group']).agg({'sum': "sum", 'count': "sum"}).reset_index()
+    p1 = grouped['sum'] / grouped['count']
+    grouped['gini'] = 1 - p1 ** 2 - (1 - p1) ** 2
+    totals = grouped.groupby('scenario')['count'].transform('sum')
+    grouped['w_gini'] = grouped['gini'] * grouped['count'] / totals
+    summary = grouped.groupby('scenario')['w_gini'].sum()
+    best_scenario = summary.idxmin()
+    return df[df['scenario'] == best_scenario]
+
 def calc_rmse(df, raw_data):
     df_rollup_1 = df.groupby(['scenario', 'group']).agg({'sum':"sum"})
     df_rollup_1.columns = ['events']
@@ -441,231 +559,190 @@ def calc_rmse(df, raw_data):
     df_best = df[df['scenario'] == best_scenario]
     return df_best
 
+def _make_contiguous(lower, upper):
+    """Each bin starts where the previous one ends, so bins never overlap.
+
+    Discrete values use ``(value - 1, value]`` as their fine bin, which overlaps
+    for non-integer values closer than 1 apart (e.g. 0.5 and 0.7).
+    """
+    lower = list(lower)
+    upper = list(upper)
+    for i in range(1, len(lower)):
+        lower[i] = upper[i - 1]
+    return lower, upper
+
+
 def rollup_best(df, track, var_type):
-    df_missing = df[df.bins=='Missing'].reset_index(drop = True)
-    df = df[df.bins!='Missing']
-    if track == 1:
-        df[['lower_bound','upper_bound']] = df['bins'].astype(str).str.split(',',expand=True)
-        df['lb_clean']=pd.to_numeric(df['lower_bound'].apply(lambda x: re.sub(r'[^-.0-9\s]','',x)))
-        df['ub_clean']=pd.to_numeric(df['upper_bound'].apply(lambda x: re.sub(r'[^-.0-9\s]','',x)))
-    else:
-        df['lower_bound'] = pd.to_numeric(df['bins'])-1
-        df['upper_bound'] = pd.to_numeric(df['bins'])
-        df['lb_clean'] = df['lower_bound']
-        df['ub_clean'] = df['upper_bound']
-    if var_type == 'categorical':
-        df_clean=df.groupby(['group']).agg({'lb_clean':"min", 'ub_clean':"max", 'sum':"sum", 'count':"sum", 'list_values':"sum"})
-    else:
-        df_clean=df.groupby(['group']).agg({'lb_clean':"min", 'ub_clean':"max", 'sum':"sum", 'count':"sum"})
-        df_clean["list_values"] = "(" + df_clean["lb_clean"].astype(int).astype(str) + ", " + df_clean["ub_clean"].astype(int).astype(str) + "]"
+    df_missing = df[df.bins.astype(str)=='Missing'].reset_index(drop = True)
+    df = df[df.bins.astype(str)!='Missing'].copy()
     if df.empty:
         print("ERROR: df is empty in coarse_classing!")
         raise ValueError("DataFrame is empty in coarse_classing")
+    if track == 1:
+        bounds = df['bins'].astype(str).str.split(',', n=1, expand=True)
+        df['lb_clean'] = pd.to_numeric(bounds[0].str.replace(r'[^-+.0-9eE]', '', regex=True), errors='coerce')
+        df['ub_clean'] = pd.to_numeric(bounds[1].str.replace(r'[^-+.0-9eE]', '', regex=True), errors='coerce')
+    else:
+        df['lb_clean'] = pd.to_numeric(df['bins'], errors='coerce')-1
+        df['ub_clean'] = pd.to_numeric(df['bins'], errors='coerce')
+    if var_type == 'categorical':
+        df['list_values'] = df['list_values'].apply(as_value_list)
+        df_clean=df.groupby(['group']).agg({'lb_clean':"min", 'ub_clean':"max", 'sum':"sum", 'count':"sum", 'list_values':"sum"})
+    else:
+        df_clean=df.groupby(['group']).agg({'lb_clean':"min", 'ub_clean':"max", 'sum':"sum", 'count':"sum"})
+        df_clean = df_clean.sort_values('ub_clean')
+        lower, upper = _make_contiguous(df_clean['lb_clean'], df_clean['ub_clean'])
+        df_clean['lb_clean'] = lower
+        df_clean['ub_clean'] = upper
+        df_clean["list_values"] = [interval_label(lo, up) for lo, up in zip(lower, upper)]
     df_clean['variable']=df['variable'].iloc[0]
     df_clean['bad_rate']=df_clean['sum']/df_clean['count']
-    df_clean_2=df_clean[['variable','lb_clean','ub_clean','sum','count','bad_rate', 'list_values']]
+    df_clean_2=df_clean[['variable','lb_clean','ub_clean','sum','count','bad_rate', 'list_values']].copy()
     df_clean_2.columns = ['variable','lower_bound','upper_bound', 'events', 'all_records', 'event_rate', 'list_values']
     df_clean_2['missing']=0
     if df_missing.empty:
-        return df_clean_2
+        return df_clean_2.reset_index(drop=True)
+    group_label = df_missing['group'].iloc[0]
+    missing_events = df_missing['sum'].iloc[0]
+    missing_count = df_missing['count'].iloc[0]
+    if group_label in df_clean_2.index:
+        df_clean_2.loc[group_label, 'missing'] = 1
+        df_clean_2.loc[group_label, 'events'] = df_clean_2.loc[group_label, 'events'] + missing_events
+        df_clean_2.loc[group_label, 'all_records'] = df_clean_2.loc[group_label, 'all_records'] + missing_count
+        df_clean_2['event_rate'] = df_clean_2['events'] / df_clean_2['all_records']
     else:
-        group_label = df_missing['group'].iloc[0]
-        if group_label in df_clean_2.index:
-            df_clean_2.loc[group_label, 'missing'] = 1
-            df_clean_2.loc[group_label, 'events'] = df_clean_2.loc[group_label, 'events'] + df_missing.loc[0, 'sum']
-            df_clean_2.loc[group_label, 'all_records'] = df_clean_2.loc[group_label, 'all_records'] +  + df_missing.loc[0, 'count']
-            df_clean_2['event_rate'] = df_clean_2['events'] / df_clean_2['all_records']
-        else:
-            missing_variable = df_missing['variable'].iloc[0]
-            missing_lb = np.nan
-            missing_ub = np.nan
-            missing_events = df_missing['sum'].iloc[0]
-            missing_all_records = df_missing['count'].iloc[0]
-            missing_event_rate = df_missing['average'].iloc[0]
-            missing_list_values = 'Missing'
-            df_missing_for_append = pd.DataFrame([missing_variable, missing_lb, missing_ub, missing_events, missing_all_records, missing_event_rate, missing_list_values, 1]).transpose()
-            df_missing_for_append.columns = ['variable','lower_bound','upper_bound', 'events', 'all_records', 'event_rate', 'list_values', 'missing']
-            df_clean_2 = pd.concat([df_clean_2, df_missing_for_append])
-        df_clean_2 = df_clean_2.reset_index(drop=True)
-        return df_clean_2
+        missing_row = pd.DataFrame([{
+            'variable': df_missing['variable'].iloc[0],
+            'lower_bound': np.nan,
+            'upper_bound': np.nan,
+            'events': missing_events,
+            'all_records': missing_count,
+            'event_rate': missing_events / missing_count if missing_count else 0,
+            'list_values': 'Missing' if var_type == 'numerical' else [],
+            'missing': 1,
+        }])
+        df_clean_2 = pd.concat([df_clean_2, missing_row])
+    return df_clean_2.reset_index(drop=True)
 
-def coarse_classing(df, min_leaf_size, max_branches, track, var_type, monotonic):
+
+def fine_bins_output(df, var_type):
+    """Fine bins returned unchanged when no coarse grouping satisfies the constraints."""
+    out = df.copy()
+    missing_mask = out['bins'].astype(str) == 'Missing'
+    out['lower_bound'] = pd.to_numeric(out['lb_clean'], errors='coerce')
+    out['upper_bound'] = pd.to_numeric(out['ub_clean'], errors='coerce')
+    out.loc[missing_mask, ['lower_bound', 'upper_bound']] = np.nan
+    out['missing'] = missing_mask.astype(int)
+    out['event_rate'] = np.where(out['count'] > 0, out['sum'] / out['count'].where(out['count'] > 0, 1), 0)
+    real = out[~missing_mask].sort_values('upper_bound')
+    if var_type == 'numerical':
+        lower, upper = _make_contiguous(real['lower_bound'], real['upper_bound'])
+        real = real.assign(lower_bound=lower, upper_bound=upper,
+                           list_values=[interval_label(lo, up) for lo, up in zip(lower, upper)])
+        missing_rows = out[missing_mask].assign(list_values='Missing')
+    else:
+        real = real.assign(list_values=real['list_values'].apply(as_value_list))
+        missing_rows = out[missing_mask].assign(list_values=[[] for _ in range(int(missing_mask.sum()))])
+    out = pd.concat([real, missing_rows]).rename(columns={"sum": "events", "count": "all_records"})
+    return out[['variable','lower_bound','upper_bound','events','all_records','event_rate','missing','list_values']].reset_index(drop=True)
+
+
+def coarse_classing(df, min_leaf_size, max_branches, track, var_type, monotonic, criteria='entropy'):
     if df.empty:
         print("ERROR: df is empty after removing missing values!")
         raise ValueError("No valid bins available for coarse classing")
-    
+
     df['group'] = 1
     df_scenarios = iterate(df)
     df_valid = check_conditions(df_scenarios, min_leaf_size, max_branches, monotonic)
     if df_valid.shape[0] == 0:
-        df['event_rate'] = df['sum'] / df['count']
-        df['missing'] = df.apply(lambda x: 1 if x['bins']=='Missing' else 0, axis=1)
-        df = df.rename(columns={"sum": "events", "count": "all_records"})
-        return df[['variable','lower_bound','upper_bound','events','all_records','event_rate','missing','list_values']], 1, var_type
+        return fine_bins_output(df, var_type), 1, var_type
+    if str(criteria).lower() == 'gini':
+        df_best = calc_gini(df_valid)
     else:
         df_best = calc_entropy(df_valid)
-        df_clean = rollup_best(df_best, track, var_type)
-        return df_clean[['variable','lower_bound','upper_bound','events','all_records','event_rate','missing','list_values']], 0, var_type
+    df_clean = rollup_best(df_best, track, var_type)
+    return df_clean[['variable','lower_bound','upper_bound','events','all_records','event_rate','missing','list_values']], 0, var_type
 
 def coarse_classing_regression(df, min_leaf_size, max_branches, track, var_type, raw_data, monotonic):
     if df.empty:
         print("ERROR: df is empty after removing missing values!")
         raise ValueError("No valid bins available for coarse classing")
-        
+
     df['group'] = 1
     df_scenarios = iterate(df)
-    
     df_valid = check_conditions(df_scenarios, min_leaf_size, max_branches, monotonic)
-    
     if df_valid.shape[0] == 0:
-        df['event_rate'] = df['sum'] / df['count']
-        df['missing'] = df.apply(lambda x: 1 if x['bins']=='Missing' else 0, axis=1)
-        df = df.rename(columns={"sum": "events", "count": "all_records"})
-        return df[['variable','lower_bound','upper_bound','events','all_records','event_rate','missing','list_values']], 1, var_type
-    else:
-        df_best = calc_rmse(df_valid, raw_data)
-        df_clean = rollup_best(df_best, track, var_type)
-        return df_clean[['variable','lower_bound','upper_bound','events','all_records','event_rate','missing','list_values']], 0, var_type
+        return fine_bins_output(df, var_type), 1, var_type
+    df_best = calc_rmse(df_valid, raw_data)
+    df_clean = rollup_best(df_best, track, var_type)
+    return df_clean[['variable','lower_bound','upper_bound','events','all_records','event_rate','missing','list_values']], 0, var_type
 
 def add_nodes(df, parent_node, max_depth, min_node_split, error, node_master, node_datasets, event_flag, mapper):
     node_master_fn = node_master.copy()
     node_datasets_fn = node_datasets.copy()
-    #print(f'error:{error}')
-    #print(node_master_fn)
     if error == 1:
         node_master_fn.loc[node_master_fn['node_number'] == parent_node, 'leaf_flag'] = 1
-        #print(node_master_fn)
         return node_master_fn, node_datasets_fn
-    else:
-        node_sp = node_datasets_fn[node_datasets_fn['node_number']==parent_node]
-        for i in range(df.shape[0]):
-            group = i+1
-            lower = df['lower_bound'].iloc[i]
-            upper = df['upper_bound'].iloc[i]
-            variable = df['variable'].iloc[i]
-            missing = df['missing'].iloc[i]
-            list_values = df['list_values'].iloc[i]
-            var_type = extract_dtype(variable, mapper)
-            if i == 0:
-                if var_type == 'numerical':
-                    if is_na_like(lower) or is_na_like(upper):
-                        df_split = node_sp[node_sp[variable].isna()]
-                        node_rule = "".join([variable, " == np.nan"])
-                        node_branch = "".join([" == np.nan"])
-                    elif missing == 1:
-                        df_split = node_sp[(node_sp[variable] <= upper) | (node_sp[variable].isna())]
-                        node_rule = "".join(["(", variable, " <= ", str(upper), ") | (", variable, " == np.nan)"])
-                        node_branch = "".join([" <= ", str(upper), " | == np.nan"])
-                    else:
-                        df_split = node_sp[node_sp[variable] <= upper]
-                        node_rule = "".join([variable, " <= ", str(upper)])
-                        node_branch = "".join([" <= ", str(upper)])
-                elif var_type == 'categorical':
-                    if is_na_like(lower) or is_na_like(upper):
-                        df_split = node_sp[node_sp[variable].isna()]
-                        node_rule = "".join([variable, " == np.nan"])
-                        node_branch = "".join([" == np.nan"])
-                    elif missing == 1:
-                        df_split = node_sp[(node_sp[variable].isin(list_values)) | (node_sp[variable].isna())]
-                        node_rule = "".join(["(", variable, " in ", str(list_values), ") | (", variable, " == np.nan)"])
-                        node_branch = "".join([" in ", str(list_values), " | == np.nan"])
-                    else:
-                        df_split = node_sp[node_sp[variable].isin(list_values)]
-                        node_rule = "".join([variable, " in ", str(list_values)])
-                        node_branch = "".join([" in ", str(list_values)])
-                lower_bound = lower
-                upper_bound = upper
-            elif i == df.shape[0] - 1:
-                if var_type == 'numerical':
-                    if is_na_like(lower) or is_na_like(upper):
-                        df_split = node_sp[node_sp[variable].isna()]
-                        node_rule = "".join([variable, " == np.nan"])
-                        node_branch = "".join([" == np.nan"])
-                    elif missing == 1:
-                        df_split = node_sp[(node_sp[variable] > lower) | (node_sp[variable].isna())]
-                        node_rule = "".join(["(", variable, " > ", str(lower), ") | (", variable, " == np.nan)"])
-                        node_branch = "".join([" > ", str(lower), " | == np.nan"])
-                    else:
-                        df_split = node_sp[node_sp[variable] > lower]
-                        node_rule = "".join([variable, " > ", str(lower)])
-                        node_branch = "".join([" > ", str(lower)])
-                elif var_type == 'categorical':
-                    if is_na_like(lower) or is_na_like(upper):
-                        df_split = node_sp[node_sp[variable].isna()]
-                        node_rule = "".join([variable, " == np.nan"])
-                        node_branch = "".join([" == np.nan"])
-                    elif missing == 1:
-                        df_split = node_sp[(node_sp[variable].isin(list_values)) | (node_sp[variable].isna())]
-                        node_rule = "".join(["(", variable, " in ", str(list_values), ") | (", variable, " == np.nan)"])
-                        node_branch = "".join([" in ", str(list_values), " | == np.nan"])
-                    else:
-                        df_split = node_sp[node_sp[variable].isin(list_values)]
-                        node_rule = "".join([variable, " in ", str(list_values)])
-                        node_branch = "".join([" in ", str(list_values)])
-                lower_bound = lower
-                upper_bound = upper
-            else:
-                if var_type == 'numerical':
-                    if is_na_like(lower) or is_na_like(upper):
-                        df_split = node_sp[node_sp[variable].isna()]
-                        node_rule = "".join([variable, " == np.nan"])
-                        node_branch = "".join([" == np.nan"])
-                    elif missing == 1:
-                        df_split = node_sp[((node_sp[variable] > lower) & (node_sp[variable] <= upper)) | (node_sp[variable].isna())]
-                        node_rule = "".join(["(", variable, " > ", str(lower), " and ", variable, " <= ", str(upper), ") | (", variable, " == np.nan)"])
-                        node_branch = "".join(["(", str(lower), ", ", str(upper), "]", " | == np.nan"])
-                    else:
-                        df_split = node_sp[(node_sp[variable] > lower) & (node_sp[variable] <= upper)]
-                        node_rule = "".join([variable, " > ", str(lower), " and ", variable, " <= ", str(upper)])
-                        node_branch = "".join(["(", str(lower), ", ", str(upper), "]"])
-                elif var_type == 'categorical':
-                    if is_na_like(lower) or is_na_like(upper):
-                        df_split = node_sp[node_sp[variable].isna()]
-                        node_rule = "".join([variable, " == np.nan"])
-                        node_branch = "".join([" == np.nan"])
-                    elif missing == 1:
-                        df_split = node_sp[(node_sp[variable].isin(list_values)) | (node_sp[variable].isna())]
-                        node_rule = "".join(["(", variable, " in ", str(list_values), ") | (", variable, " == np.nan)"])
-                        node_branch = "".join([" in ", str(list_values), " | == np.nan"])
-                    else:
-                        df_split = node_sp[node_sp[variable].isin(list_values)]
-                        node_rule = "".join([variable, " in ", str(list_values)])
-                        node_branch = "".join([" in ", str(list_values)])
-                lower_bound = lower
-                upper_bound = upper
-            last_node_number = node_master_fn['node_number'].max()
-            new_node_number = last_node_number + 1
-            parent_level = node_master_fn.loc[node_master_fn['node_number'] == parent_node, 'level'].values[0]
-            child_level = parent_level + 1
-            parent_branch = node_master_fn.loc[node_master_fn['node_number'] == parent_node, 'branch'].values[0]
-            # Fix floating-point precision issues in branch calculation
-            child_branch = round(parent_branch + (group/pow(10, child_level)), child_level)
-            count = df_split.shape[0]
-            events = df_split[event_flag].sum()
-            non_events = count - events
-            event_rate = events / count
-            if child_level < max_depth and count >= min_node_split:
-                leaf_flag = 0
-            else:
-                leaf_flag = 1
-            for_node_append = pd.DataFrame([new_node_number, parent_node, child_level, child_branch, leaf_flag, count, events, non_events, event_rate, variable, node_rule, node_branch, lower_bound, upper_bound, list_values, missing]).transpose()
-            for_node_append.columns = ['node_number','parent_node','level','branch','leaf_flag','count','events','non_events','event_rate', 'variable', 'node_rule', 'node_branch', 'lower_bound', 'upper_bound', 'list_values', 'missing']
-            node_master_fn = pd.concat([node_master_fn, for_node_append])
-            df_split.loc[:, 'node_number'] = new_node_number
-            node_datasets_fn = pd.concat([node_datasets_fn, df_split])
-        return node_master_fn, node_datasets_fn
+    if df.shape[0] > MAX_BRANCHES_LIMIT:
+        raise ValueError(
+            f"A node can be split into at most {MAX_BRANCHES_LIMIT} branches; "
+            f"{df.shape[0]} were requested. Merge some bins and try again."
+        )
+    if df.shape[0] < 2:
+        raise ValueError("A split needs at least two branches.")
 
-def split_node(node_number, min_leaf_size, max_branches, max_depth, min_node_split, X_col, node_master, node_datasets, event_flag, mapper, regression_flag, monotonic, var_list):
-    if regression_flag == 0:
-        top_iv, iv_calc, df_iv, track, var_type = calc_iv(node_number, node_datasets, X_col, event_flag, mapper, var_list)
-        df_out, error, var_type = coarse_classing(df_iv, min_leaf_size, max_branches, track, var_type, monotonic)
-        node_master_fn, node_datasets_fn = add_nodes(df_out, node_number, max_depth, min_node_split, error, node_master, node_datasets, event_flag, mapper)
-        return node_master_fn, node_datasets_fn
-    else:
-        top_iv, iv_calc, df_iv, track, var_type, raw_data = calc_iv_regression(node_number, node_datasets, X_col, event_flag, mapper, var_list)
-        df_out, error, var_type = coarse_classing_regression(df_iv, min_leaf_size, max_branches, track, var_type, raw_data, monotonic)
-        node_master_fn, node_datasets_fn = add_nodes(df_out, node_number, max_depth, min_node_split, error, node_master, node_datasets, event_flag, mapper)
-        return node_master_fn, node_datasets_fn
+    rows = df.reset_index(drop=True)
+    node_sp = node_datasets_fn[node_datasets_fn['node_number']==parent_node]
+    splits = compute_splits(node_sp, rows, mapper)
+    parent_row = node_master_fn.loc[node_master_fn['node_number'] == parent_node]
+    parent_level = parent_row['level'].values[0]
+    parent_branch = parent_row['branch'].values[0]
+    child_level = parent_level + 1
+
+    group = 0
+    for i, (mask, node_rule, node_branch, list_values) in enumerate(splits):
+        df_split = node_sp[mask]
+        count = df_split.shape[0]
+        lower = rows['lower_bound'].iloc[i]
+        upper = rows['upper_bound'].iloc[i]
+        if count == 0 and is_missing_only(lower, upper):
+            continue  # a separate missing node for a node without missing values
+        group += 1
+        raw_missing = rows['missing'].iloc[i]
+        missing = 1 if is_missing_only(lower, upper) else (0 if is_na_like(raw_missing) else int(raw_missing))
+        variable = rows['variable'].iloc[i]
+        new_node_number = node_master_fn['node_number'].max() + 1
+        child_branch = round(parent_branch + (group/pow(10, child_level)), child_level)
+        events = df_split[event_flag].sum()
+        non_events = count - events
+        event_rate = events / count if count else 0
+        leaf_flag = 0 if (child_level < max_depth and count >= min_node_split) else 1
+        lower_bound = np.nan if is_na_like(lower) else float(lower)
+        upper_bound = np.nan if is_na_like(upper) else float(upper)
+        for_node_append = pd.DataFrame([[new_node_number, parent_node, child_level, child_branch, leaf_flag, count, events, non_events, event_rate, variable, node_rule, node_branch, lower_bound, upper_bound, list_values, missing]],
+                                       columns=['node_number','parent_node','level','branch','leaf_flag','count','events','non_events','event_rate', 'variable', 'node_rule', 'node_branch', 'lower_bound', 'upper_bound', 'list_values', 'missing'],
+                                       dtype=object)
+        node_master_fn = pd.concat([node_master_fn, for_node_append])
+        df_split = df_split.copy()
+        df_split.loc[:, 'node_number'] = new_node_number
+        node_datasets_fn = pd.concat([node_datasets_fn, df_split])
+    node_master_fn.loc[node_master_fn['node_number'] == parent_node, 'leaf_flag'] = 0
+    return node_master_fn, node_datasets_fn
+
+def split_node(node_number, min_leaf_size, max_branches, max_depth, min_node_split, X_col, node_master, node_datasets, event_flag, mapper, regression_flag, monotonic, var_list, criteria='entropy'):
+    try:
+        if regression_flag == 1:
+            top_iv, iv_calc, df_iv, track, var_type, raw_data = calc_iv_regression(node_number, node_datasets, X_col, event_flag, mapper, var_list)
+            df_out, error, var_type = coarse_classing_regression(df_iv, min_leaf_size, max_branches, track, var_type, raw_data, monotonic)
+        else:
+            top_iv, iv_calc, df_iv, track, var_type = calc_iv(node_number, node_datasets, X_col, event_flag, mapper, var_list)
+            df_out, error, var_type = coarse_classing(df_iv, min_leaf_size, max_branches, track, var_type, monotonic, criteria)
+    except NoEligibleVariable:
+        df_out, error = None, 1
+    if error == 0 and df_out.shape[0] < 2:
+        error = 1  # nothing to split into
+    return add_nodes(df_out, node_number, max_depth, min_node_split, error, node_master, node_datasets, event_flag, mapper)
 
 def next_node_to_split(node_master, max_depth):
     node_to_split = 0
@@ -674,29 +751,28 @@ def next_node_to_split(node_master, max_depth):
         if row['leaf_flag'] == 0 and row['level'] < max_depth and row['node_number'] not in parent_nodes:
             node_to_split = row['node_number']
             break
-    return node_to_split    
+    return node_to_split
 
-def build_tree(input_path, event_flag, max_depth, min_node_split, min_leaf_size, max_branches, mapper, regression_flag, monotonic, unique_var):
+def build_tree(input_path, event_flag, max_depth, min_node_split, min_leaf_size, max_branches, mapper, regression_flag, monotonic, unique_var, criteria='entropy'):
     X_col, node_master, node_datasets = init_setup(input_path, event_flag, max_depth, min_node_split, min_leaf_size, max_branches)
+    # The root is split only if it meets min_node_split / max_depth like any other node.
+    if node_master['count'].iloc[0] < min_node_split or max_depth < 1:
+        node_master['leaf_flag'] = 1
     while True:
         node_number = next_node_to_split(node_master, max_depth)
         if node_number == 0:
             break
-        if unique_var == 1:
-            var_list = track_parents(node_master, node_number)
-        else:
-            var_list = []
-        node_master, node_datasets = split_node(node_number, min_leaf_size, max_branches, max_depth, min_node_split, X_col, node_master, node_datasets, event_flag, mapper, regression_flag, monotonic, var_list)
+        var_list = track_parents(node_master, node_number) if unique_var == 1 else []
+        node_master, node_datasets = split_node(node_number, min_leaf_size, max_branches, max_depth, min_node_split, X_col, node_master, node_datasets, event_flag, mapper, regression_flag, monotonic, var_list, criteria)
     return node_master, node_datasets
-	
+
 def del_subtree(df, df_node, node_number):
     # Create a copy to avoid modifying the original DataFrame
     df_copy = df.copy()
-    df_copy['branch_str'] = df_copy['branch'].apply(lambda x: format(x, 'g'))
+    df_copy['branch_str'] = df_copy['branch'].apply(branch_str)
     filtered_df = df_copy[df_copy['node_number']==node_number]
     if filtered_df.empty:
         print(f"ERROR: Node {node_number} not found in del_subtree!")
-        print(f"Available nodes: {list(df_copy['node_number'])}")
         raise ValueError(f"Node {node_number} not found in del_subtree")
     str_del = filtered_df['branch_str'].iloc[0]
     df_copy['mark'] = (df_copy['branch_str'].str.startswith(str_del) & df_copy['branch_str'].ne(str_del)).astype(int)
@@ -706,11 +782,10 @@ def del_subtree(df, df_node, node_number):
     return df_filtered.drop(['branch_str','mark'], axis=1), df_node_return
 
 def next_node_to_split_node(df, max_depth, node_number): ## df is node_master
-    df['branch_str'] = df['branch'].apply(lambda x: format(x, 'g')) ## convert float to string
+    df['branch_str'] = df['branch'].apply(branch_str) ## helper columns; build_tree_node drops them
     filtered_df = df[df['node_number']==node_number]
     if filtered_df.empty:
         print(f"ERROR: Node {node_number} not found in next_node_to_split_node!")
-        print(f"Available nodes: {list(df['node_number'])}")
         raise ValueError(f"Node {node_number} not found in next_node_to_split_node")
     str_del = filtered_df['branch_str'].iloc[0] ## identify the branch of the parent node to be split
     df['mark'] = df['branch_str'].str.startswith(str_del).astype(int) ## mark node_master for the correct branch only
@@ -721,67 +796,64 @@ def next_node_to_split_node(df, max_depth, node_number): ## df is node_master
         if row['leaf_flag'] == 0 and row['level'] < max_depth and row['node_number'] not in parent_nodes:
             node_to_split = row['node_number']
             break
-    return node_to_split  
+    return node_to_split
 
-def build_tree_node(input_path, event_flag, max_depth, min_node_split, min_leaf_size, max_branches, node_to_split, X_col, node_master, node_datasets, mapper, regression_flag):
+def build_tree_node(input_path, event_flag, max_depth, min_node_split, min_leaf_size, max_branches, node_to_split, X_col, node_master, node_datasets, mapper, regression_flag, monotonic=0, unique_var=0, criteria='entropy'):
+    # Each split either adds children or marks the node a leaf, so the loop always
+    # terminates; the cap only guards against a corrupted node_master.
+    root = node_master.loc[node_master['node_number'] == node_to_split]
+    if not root.empty and (root['count'].iloc[0] < min_node_split or root['level'].iloc[0] >= max_depth):
+        node_master = node_master.copy()
+        node_master.loc[node_master['node_number'] == node_to_split, 'leaf_flag'] = 1
+        return node_master, node_datasets
     iteration_count = 0
-    while True:
+    max_iterations = 10000
+    while iteration_count < max_iterations:
         node_number = next_node_to_split_node(node_master, max_depth, node_to_split)
         if node_number == 0:
             break
         iteration_count += 1
-        node_master, node_datasets = split_node(node_number, min_leaf_size, max_branches, max_depth, min_node_split, X_col, node_master, node_datasets, event_flag, mapper, regression_flag, 0, [])
-        if iteration_count > 10:  # Safety break to prevent infinite loops
-            print("WARNING: Too many iterations, breaking loop")
-            break
-    
+        var_list = track_parents(node_master, node_number) if unique_var == 1 else []
+        node_master, node_datasets = split_node(node_number, min_leaf_size, max_branches, max_depth, min_node_split, X_col, node_master, node_datasets, event_flag, mapper, regression_flag, monotonic, var_list, criteria)
     print(f"build_tree_node completed after {iteration_count} iterations")
-    print(f"Final node_master shape: {node_master.shape}")
+    node_master = node_master.drop(columns=[c for c in ('branch_str', 'mark') if c in node_master.columns])
     return node_master, node_datasets
 
 def find_var(node_number, node_datasets, X_col, event_flag, mapper):
-    df_iv=pd.DataFrame([0,0]).transpose()
-    df_iv.columns=['variable','iv']
     X = node_datasets[node_datasets.node_number==node_number][X_col]
     y = node_datasets[node_datasets.node_number==node_number][event_flag]
+    rows = []
     for i in X.columns:
-        if extract_dtype(i, mapper) == 'numerical':
+        dtype = extract_dtype(i, mapper)
+        if dtype == 'numerical':
             iv_calc, df_bins, track = add_bins(X, y, str(i))
-            df_new=pd.DataFrame([i,iv_calc]).transpose()
-            df_new.columns=['variable','iv']
-            df_iv=pd.concat([df_new, df_iv], axis=0)
-        elif extract_dtype(i, mapper) == 'categorical':
+        elif dtype == 'categorical':
             df_mod, mapping = var_key_cat(X, y, str(i))
             iv_calc, df_bins, track = add_bins(df_mod, df_mod.badflag, 'var_key')
-            df_new=pd.DataFrame([i,iv_calc]).transpose()
-            df_new.columns=['variable','iv']
-            df_iv=pd.concat([df_new, df_iv], axis=0)    
-    df_iv=df_iv.sort_values(['iv'], ascending=[False])
-    df_iv=df_iv.reset_index(drop=True)
-    return df_iv[['variable','iv']]
+        else:
+            continue
+        rows.append({'variable': i, 'iv': float(iv_calc)})
+    df_iv = pd.DataFrame(rows, columns=['variable', 'iv'])
+    return df_iv.sort_values('iv', ascending=False).reset_index(drop=True)
 
 def find_var_regression(node_number, node_datasets, X_col, event_flag, mapper):
-    df_iv=pd.DataFrame([0,0]).transpose()
-    df_iv.columns=['variable','rmse']
     X = node_datasets[node_datasets.node_number==node_number][X_col]
     y = node_datasets[node_datasets.node_number==node_number][event_flag]
+    rows = []
     for i in X.columns:
-        if extract_dtype(i, mapper) == 'numerical':
+        dtype = extract_dtype(i, mapper)
+        if dtype == 'numerical':
             rmse, df_bins, track, raw_data = add_bins_regression(X, y, str(i))
-            df_new=pd.DataFrame([i,rmse]).transpose()
-            df_new.columns=['variable','rmse']
-            df_iv=pd.concat([df_new, df_iv], axis=0)
-        elif extract_dtype(i, mapper) == 'categorical':
+        elif dtype == 'categorical':
             df_mod, mapping = var_key_cat(X, y, str(i))
             rmse, df_bins, track, raw_data = add_bins_regression(df_mod, df_mod.badflag, 'var_key')
-            df_new=pd.DataFrame([i,rmse]).transpose()
-            df_new.columns=['variable','rmse']
-            df_iv=pd.concat([df_new, df_iv], axis=0)    
-    df_iv=df_iv.sort_values(['rmse'], ascending=[True])
-    df_iv=df_iv.reset_index(drop=True)
-    return df_iv[df_iv['rmse']!=0][['variable','rmse']]
+        else:
+            continue
+        rows.append({'variable': i, 'rmse': float(rmse)})
+    df_iv = pd.DataFrame(rows, columns=['variable', 'rmse'])
+    return df_iv.sort_values('rmse', ascending=True).reset_index(drop=True)
 
-def best_split(node_number, node_datasets, X_col, event_flag, variable_name, min_leaf_size, max_branches, mapper):
+def best_split(node_number, node_datasets, X_col, event_flag, variable_name, min_leaf_size, max_branches, mapper, monotonic=0, criteria='entropy'):
     X = node_datasets[node_datasets.node_number==node_number][X_col]
     y = node_datasets[node_datasets.node_number==node_number][event_flag]
     if extract_dtype(variable_name, mapper) == 'numerical':
@@ -844,10 +916,10 @@ def best_split(node_number, node_datasets, X_col, event_flag, variable_name, min
         df_bins=df_bins.sort_values(['lb_clean'], ascending=[True])
         df_bins=df_bins.reset_index(drop=True)
         var_type = 'categorical'
-    df_out, error, var_type = coarse_classing(df_bins, min_leaf_size, max_branches, track, var_type, 0)
+    df_out, error, var_type = coarse_classing(df_bins, min_leaf_size, max_branches, track, var_type, monotonic, criteria)
     return df_out
 
-def best_split_regression(node_number, node_datasets, X_col, event_flag, variable_name, min_leaf_size, max_branches, mapper):
+def best_split_regression(node_number, node_datasets, X_col, event_flag, variable_name, min_leaf_size, max_branches, mapper, monotonic=0):
     X = node_datasets[node_datasets.node_number==node_number][X_col]
     y = node_datasets[node_datasets.node_number==node_number][event_flag]
     if extract_dtype(variable_name, mapper) == 'numerical':
@@ -887,79 +959,35 @@ def best_split_regression(node_number, node_datasets, X_col, event_flag, variabl
             return mapping[(mapping["var_key"] > row["lb_clean"]) &(mapping["var_key"] <= row["ub_clean"])][variable_name].to_list()
         df_bins["list_values"] = df_bins.apply(get_values, axis=1)
         var_type = 'categorical'
-    df_out, error, var_type = coarse_classing_regression(df_bins, min_leaf_size, max_branches, track, var_type, raw_data, 0)
+    df_out, error, var_type = coarse_classing_regression(df_bins, min_leaf_size, max_branches, track, var_type, raw_data, monotonic)
     return df_out
 
 def eval_split(node_number, node_datasets, event_flag, df, mapper):
+    """Records / events / rate for each candidate split row (same rules as add_nodes)."""
     node_sp = node_datasets[node_datasets["node_number"] == node_number]
-    df_summ=pd.DataFrame(columns=['all_records', 'event_rate', 'events', 'lower_bound', 'upper_bound', 'variable'])
-
-    for i in range(df.shape[0]):
-        lower = df['lower_bound'].iloc[i]
-        upper = df['upper_bound'].iloc[i]
-        variable = df['variable'].iloc[i]
-        missing = df['missing'].iloc[i]
-        list_values = df['list_values'].iloc[i]
-        var_type = extract_dtype(variable, mapper)
-        if i == 0:
-            if var_type == 'numerical':
-                if is_na_like(lower) or is_na_like(upper):
-                    df_split = node_sp[node_sp[variable].isna()]
-                elif missing == 1:
-                    df_split = node_sp[(node_sp[variable] <= upper) | (node_sp[variable].isna())]
-                else:
-                    df_split = node_sp[node_sp[variable] <= upper]
-            elif var_type == 'categorical':
-                if is_na_like(lower) or is_na_like(upper):
-                    df_split = node_sp[node_sp[variable].isna()]
-                elif missing == 1:
-                    df_split = node_sp[(node_sp[variable].isin(list_values)) | (node_sp[variable].isna())]
-                else:
-                    df_split = node_sp[node_sp[variable].isin(list_values)]
-        elif i == df.shape[0] - 1:
-            if var_type == 'numerical':
-                if is_na_like(lower) or is_na_like(upper):
-                    df_split = node_sp[node_sp[variable].isna()]
-                elif missing == 1:
-                    df_split = node_sp[(node_sp[variable] > lower) | (node_sp[variable].isna())]
-                else:
-                    df_split = node_sp[node_sp[variable] > lower]
-            elif var_type == 'categorical':
-                if is_na_like(lower) or is_na_like(upper):
-                    df_split = node_sp[node_sp[variable].isna()]
-                elif missing == 1:
-                    df_split = node_sp[(node_sp[variable].isin(list_values)) | (node_sp[variable].isna())]
-                else:
-                    df_split = node_sp[node_sp[variable].isin(list_values)]
-        else:
-            if var_type == 'numerical':
-                if is_na_like(lower) or is_na_like(upper):
-                    df_split = node_sp[node_sp[variable].isna()]
-                elif missing == 1:
-                    df_split = node_sp[((node_sp[variable] > lower) & (node_sp[variable] <= upper)) | (node_sp[variable].isna())]
-                else:
-                    df_split = node_sp[(node_sp[variable] > lower) & (node_sp[variable] <= upper)]
-            elif var_type == 'categorical':
-                if is_na_like(lower) or is_na_like(upper):
-                    df_split = node_sp[node_sp[variable].isna()]
-                elif missing == 1:
-                    df_split = node_sp[(node_sp[variable].isin(list_values)) | (node_sp[variable].isna())]
-                else:
-                    df_split = node_sp[node_sp[variable].isin(list_values)]
+    rows = df.reset_index(drop=True)
+    records = []
+    for i, (mask, _rule, _branch, list_values) in enumerate(compute_splits(node_sp, rows, mapper)):
+        df_split = node_sp[mask]
         all_records = df_split.shape[0]
         events = df_split[event_flag].sum()
-        if all_records == 0:
-            event_rate = 0
-        else:
-            event_rate = events / all_records
-        df_summ_append = pd.DataFrame([all_records, event_rate, events, lower, upper, variable, list_values, missing]).transpose()
-        df_summ_append.columns=['all_records', 'event_rate', 'events', 'lower_bound', 'upper_bound', 'variable', 'list_values', 'missing']
-        df_summ=pd.concat([df_summ, df_summ_append], axis=0)
-        
-    return df_summ
+        lower = rows['lower_bound'].iloc[i]
+        upper = rows['upper_bound'].iloc[i]
+        raw_missing = rows['missing'].iloc[i]
+        records.append({
+            'all_records': all_records,
+            'event_rate': events / all_records if all_records else 0,
+            'events': events,
+            'lower_bound': None if is_na_like(lower) else float(lower),
+            'upper_bound': None if is_na_like(upper) else float(upper),
+            'variable': rows['variable'].iloc[i],
+            'list_values': list_values,
+            'missing': 1 if is_missing_only(lower, upper) else (0 if is_na_like(raw_missing) else int(raw_missing)),
+        })
+    return pd.DataFrame(records, columns=['all_records', 'event_rate', 'events', 'lower_bound', 'upper_bound', 'variable', 'list_values', 'missing'])
 
 def copy_node(from_node, to_node, node_master, node_datasets, max_depth, min_node_split, target, mapper):
-    node_master['branch_str'] = node_master['branch'].apply(lambda x: format(x, 'g'))
+    node_master['branch_str'] = node_master['branch'].apply(branch_str)
     
     # Check if from_node exists
     from_node_exists = node_master[node_master.node_number==from_node].shape[0] > 0
@@ -978,7 +1006,7 @@ def copy_node(from_node, to_node, node_master, node_datasets, max_depth, min_nod
     else:
         df = node_master[node_master.parent_node == from_node][['variable','lower_bound', 'upper_bound', 'list_values', 'missing']]
         node_master, node_datasets = add_nodes(df, to_node, max_depth, min_node_split, 0, node_master, node_datasets, target, mapper)
-        node_master['branch_str'] = node_master['branch'].apply(lambda x: format(x, 'g'))
+        node_master['branch_str'] = node_master['branch'].apply(branch_str)
         children = node_master[node_master.parent_node==from_node].node_number.tolist()
         
         # Get branch strings with error checking
@@ -1004,7 +1032,7 @@ def copy_node(from_node, to_node, node_master, node_datasets, max_depth, min_nod
                     continue
                     
                 child_branch = child_branch_df.iloc[0, 0]
-                new_child_branch = child_branch.replace(from_branch, to_branch)
+                new_child_branch = to_branch + child_branch[len(from_branch):]
                 print("new_child_branch", new_child_branch)
                 
                 new_node_df = node_master[node_master.branch_str==new_child_branch][['node_number']]
@@ -1018,6 +1046,11 @@ def copy_node(from_node, to_node, node_master, node_datasets, max_depth, min_nod
         return node_master, node_datasets
     
 def copy_node_wrapper(from_node, to_node, node_master, node_datasets, max_depth, min_node_split, target, mapper):
+    branches = node_master.set_index('node_number')['branch']
+    if from_node in branches.index and to_node in branches.index:
+        source, target_branch = branch_str(branches[from_node]), branch_str(branches[to_node])
+        if target_branch.startswith(source):
+            raise ValueError("Cannot paste a subtree into itself or one of its own descendants.")
     node_master, node_datasets = copy_node(from_node, to_node, node_master, node_datasets, max_depth, min_node_split, target, mapper)
     
     # Update leaf_flag for the target node - if it now has children, it's no longer a leaf
@@ -1039,79 +1072,18 @@ def add_label(node_number, label, node_master):
     return node_master
 
 def add_node_init(df, parent_node, df_for_tree, node_datasets_new, mapper):
-    print(f"add_node_init called with parent_node: {parent_node}")
-    print(f"node_datasets_new columns: {list(node_datasets_new.columns)}")
-    print(f"node_datasets_new shape: {node_datasets_new.shape}")
-    
+    """Re-assign the parent's records to its children (rederivation path)."""
     node_sp = node_datasets_new[node_datasets_new['node_number']==parent_node]
-    print(f"node_sp columns: {list(node_sp.columns)}")
-    print(f"node_sp shape: {node_sp.shape}")
-    print(f"df columns: {list(df.columns)}")
-    print(f"df shape: {df.shape}")
-    
-    for i in range(df.shape[0]):
-        lower = df['lower_bound'].iloc[i]
-        upper = df['upper_bound'].iloc[i]
-        variable = df['variable'].iloc[i]
-        missing = df['missing'].iloc[i]
-        list_values = df['list_values'].iloc[i]
-        var_type = extract_dtype(variable, mapper)
-        node_number = df['node_number'].iloc[i]
-        
-        print(f"Processing row {i}: variable='{variable}', var_type='{var_type}', node_number={node_number}")
-        print(f"node_sp columns: {list(node_sp.columns)}")
-        
+    rows = df.reset_index(drop=True)
+    for variable in rows['variable'].unique():
         if variable not in node_sp.columns:
-            print(f"ERROR: Variable '{variable}' not found in node_sp columns: {list(node_sp.columns)}")
             raise ValueError(f"Variable '{variable}' not found in node_sp columns")
-        if i == 0:
-            if var_type == 'numerical':
-                if is_na_like(lower) or is_na_like(upper):
-                    df_split = node_sp[node_sp[variable].isna()]
-                elif missing == 1:
-                    df_split = node_sp[(node_sp[variable] <= upper) | (node_sp[variable].isna())]
-                else:
-                    df_split = node_sp[node_sp[variable] <= upper]
-            elif var_type == 'categorical':
-                if is_na_like(lower) or is_na_like(upper):
-                    df_split = node_sp[node_sp[variable].isna()]
-                elif missing == 1:
-                    df_split = node_sp[(node_sp[variable].isin(list_values)) | (node_sp[variable].isna())]
-                else:
-                    df_split = node_sp[node_sp[variable].isin(list_values)]
-        elif i == df.shape[0] - 1:
-            if var_type == 'numerical':
-                if is_na_like(lower) or is_na_like(upper):
-                    df_split = node_sp[node_sp[variable].isna()]
-                elif missing == 1:
-                    df_split = node_sp[(node_sp[variable] > lower) | (node_sp[variable].isna())]
-                else:
-                    df_split = node_sp[node_sp[variable] > lower]
-            elif var_type == 'categorical':
-                if is_na_like(lower) or is_na_like(upper):
-                    df_split = node_sp[node_sp[variable].isna()]
-                elif missing == 1:
-                    df_split = node_sp[(node_sp[variable].isin(list_values)) | (node_sp[variable].isna())]
-                else:
-                    df_split = node_sp[node_sp[variable].isin(list_values)]
-        else:
-            if var_type == 'numerical':
-                if is_na_like(lower) or is_na_like(upper):
-                    df_split = node_sp[node_sp[variable].isna()]
-                elif missing == 1:
-                    df_split = node_sp[((node_sp[variable] > lower) & (node_sp[variable] <= upper)) | (node_sp[variable].isna())]
-                else:
-                    df_split = node_sp[(node_sp[variable] > lower) & (node_sp[variable] <= upper)]
-            elif var_type == 'categorical':
-                if is_na_like(lower) or is_na_like(upper):
-                    df_split = node_sp[node_sp[variable].isna()]
-                elif missing == 1:
-                    df_split = node_sp[(node_sp[variable].isin(list_values)) | (node_sp[variable].isna())]
-                else:
-                    df_split = node_sp[node_sp[variable].isin(list_values)]
-        df_split['node_number'] = node_number
-        node_datasets_new = pd.concat([node_datasets_new, df_split])
-    return node_datasets_new
+    pieces = [node_datasets_new]
+    for i, (mask, _rule, _branch, _values) in enumerate(compute_splits(node_sp, rows, mapper)):
+        df_split = node_sp[mask].copy()
+        df_split['node_number'] = rows['node_number'].iloc[i]
+        pieces.append(df_split)
+    return pd.concat(pieces)
 
 def create_node_datasets(df_for_tree, mapper, node_master):
     try:

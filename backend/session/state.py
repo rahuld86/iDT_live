@@ -9,7 +9,7 @@ the DataFrames themselves. It is the unit serialized to / from Redis.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import Optional
 
 
@@ -44,6 +44,7 @@ class SessionState:
     df_col: Optional[list[dict]] = None       # column_name/datatype rows
     node_master: Optional[list[dict]] = None  # the tree (df_to_json_safe output)
     X_col: Optional[list[str]] = None         # feature column names
+    column_renames: Optional[dict] = None     # original -> renamed (reserved names)
 
     # --- pointers to heavy DataFrames in DataFrameStore (NOT the data) ---
     df_key: Optional[str] = None              # raw uploaded df
@@ -56,4 +57,7 @@ class SessionState:
     @classmethod
     def from_json(cls, raw: str) -> "SessionState":
         """Deserialize a SessionState from a JSON string produced by ``to_json``."""
-        return cls(**json.loads(raw))
+        # Ignore keys written by a newer/older version so deploys and rollbacks
+        # do not break sessions already stored in Redis.
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in json.loads(raw).items() if k in known})

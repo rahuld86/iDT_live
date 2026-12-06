@@ -12,7 +12,12 @@ import DataTypesDefinition from "@/components/DataTypesDefinition";
 import TreeAttributes from "@/components/TreeAttributes";
 import LoadingSpinner from "@/components/LoadingSpinner";
 import { CreateTreeStep, UploadMethod, TreeAttributes as TreeAttributesType, DataPreviewData } from "@/types";
-import { apiService } from "@/services/api";
+import { apiService, errorMessage } from "@/services/api";
+
+/** Multi-line toast body (rejection reasons arrive one per line). */
+const MultilineMessage = ({ text }: { text: string }) => (
+  <div className="max-h-64 overflow-y-auto whitespace-pre-line text-sm">{text}</div>
+);
 
 const CreateTree = () => {
   const navigate = useNavigate();
@@ -27,6 +32,7 @@ const CreateTree = () => {
   const [selectedTarget, setSelectedTarget] = useState("");
   const [selectedRegressionFlag, setSelectedRegressionFlag] = useState<number>(0);
   const [dataTypes, setDataTypes] = useState<Record<string, string>>({});
+  const [dropReasons, setDropReasons] = useState<Record<string, string>>({});
   const [uploadedData, setUploadedData] = useState<DataPreviewData | null>(null);
   const [isLoadingDataTypes, setIsLoadingDataTypes] = useState(false);
   const [treeAttributes, setTreeAttributes] = useState<TreeAttributesType>({
@@ -133,10 +139,14 @@ const CreateTree = () => {
       
       // Store the uploaded data
       setUploadedData(transformedData);
-      
+
+      const renames = Object.entries(data.column_renames || {});
       toast({
         title: "Import Successful",
-        description: `Data imported from ${selectedFile ? selectedFile.name : "URL"}.`,
+        description: renames.length > 0
+          ? <MultilineMessage text={`Data imported from ${selectedFile ? selectedFile.name : "URL"}.\nThese columns clash with names used internally and were renamed:\n${renames.map(([from, to]) => `  "${from}" → "${to}"`).join("\n")}\nThe rename is saved with the tree and re-applied on import.`} />
+          : `Data imported from ${selectedFile ? selectedFile.name : "URL"}.`,
+        duration: renames.length > 0 ? 12000 : undefined,
       });
       
       // Move to preview step
@@ -146,24 +156,11 @@ const CreateTree = () => {
       console.error('Error type:', typeof error);
       console.error('Error message:', error instanceof Error ? error.message : 'Unknown error');
       
-      let errorMessage = "There was an error importing your data. Please check your file or URL and try again.";
-      
-      if (error instanceof Error) {
-        if (error.message.includes('Failed to fetch')) {
-          errorMessage = "Cannot connect to the server. Please make sure the backend is running.";
-        } else if (error.message.includes('404')) {
-          errorMessage = "API endpoint not found. Please check if the backend is properly configured.";
-        } else if (error.message.includes('500')) {
-          errorMessage = "Server error occurred. Please try again later.";
-        } else {
-          errorMessage = `Error: ${error.message}`;
-        }
-      }
-      
       toast({
         title: "Import Failed",
-        description: errorMessage,
+        description: <MultilineMessage text={errorMessage(error, "There was an error importing your data. Please check your file or URL and try again.")} />,
         variant: "destructive",
+        duration: 20000,
       });
     } finally {
       setIsLoading(false);
@@ -240,13 +237,27 @@ const CreateTree = () => {
       setIsLoadingDataTypes(true);
       try {
         const typesFromAPI = await apiService.getTypes();
-        
-        // Update data types with API response
-        setDataTypes(typesFromAPI);
-        
+        let suggestions: Record<string, string> = {};
+        try {
+          suggestions = (await apiService.getDropSuggestions()).suggestions || {};
+        } catch (suggestionError) {
+          console.error('Error loading drop suggestions:', suggestionError);
+        }
+
+        // Pre-select "drop" for ID-like and zero-variance variables.
+        const withDrops = { ...typesFromAPI };
+        Object.keys(suggestions).forEach(column => {
+          if (column in withDrops) withDrops[column] = 'drop';
+        });
+        setDataTypes(withDrops);
+        setDropReasons(suggestions);
+
+        const dropCount = Object.keys(suggestions).length;
         toast({
           title: "Data Types Loaded",
-          description: "Variable types have been automatically detected from your data.",
+          description: dropCount > 0
+            ? `Variable types were detected automatically. ${dropCount} ID-like / zero-variance variable${dropCount > 1 ? 's were' : ' was'} set to Drop.`
+            : "Variable types have been automatically detected from your data.",
         });
       } catch (error) {
         console.error('Error loading data types:', error);
@@ -276,7 +287,7 @@ const CreateTree = () => {
         console.error('Error saving data types:', error);
         toast({
           title: "Error Saving Data Types",
-          description: "Failed to save data types. Please try again.",
+          description: errorMessage(error, "Failed to save data types. Please try again."),
           variant: "destructive",
         });
         return;
@@ -286,26 +297,26 @@ const CreateTree = () => {
     }
   };
 
+  // Send the tree attributes; shows the server's validation message on failure.
+  const submitHyperparameters = async () => {
+    const result = await apiService.defineHyperparameters({
+      max_depth: safeParseInt(treeAttributes.maxDepth, 5),
+      min_node_split: safeParseInt(treeAttributes.minNodeSplit, 500),
+      min_leaf_size: safeParseInt(treeAttributes.minLeafSize, 100),
+      max_branches: safeParseInt(treeAttributes.maxBranches, 5),
+      criteria: treeAttributes.criteria,
+      unique_var: safeParseInt(treeAttributes.uniqueVar, 0),
+      monotonic: safeParseInt(treeAttributes.monotonicSplits, 0)
+    });
+    result.warnings?.forEach(warning => toast({ title: "Check tree attributes", description: warning }));
+  };
+
   const handleSkipToInteractive = async () => {
     setIsLoading(true);
     
     try {
-      // Call /api/defineHP first
-      const hyperparameters = {
-        max_depth: safeParseInt(treeAttributes.maxDepth, 5),
-        min_node_split: safeParseInt(treeAttributes.minNodeSplit, 500),
-        min_leaf_size: safeParseInt(treeAttributes.minLeafSize, 100),
-        max_branches: safeParseInt(treeAttributes.maxBranches, 5),
-        criteria: treeAttributes.criteria,
-        unique_var: safeParseInt(treeAttributes.uniqueVar, 0),
-        monotonic: safeParseInt(treeAttributes.monotonicSplits, 0)
-      };
-      
-      await apiService.defineHyperparameters(hyperparameters);
-      
-      
-      // Then call /api/initTree
-      const initResult = await apiService.initTree();
+      await submitHyperparameters();
+      await apiService.initTree();
       
       toast({
         title: "Tree Initialized",
@@ -319,7 +330,7 @@ const CreateTree = () => {
       console.error('Error initializing tree:', error);
       toast({
         title: "Error Initializing Tree",
-        description: "Failed to initialize the decision tree. Please try again.",
+        description: errorMessage(error, "Failed to initialize the decision tree. Please try again."),
         variant: "destructive",
       });
     } finally {
@@ -331,20 +342,8 @@ const CreateTree = () => {
     setIsLoading(true);
     
     try {
-      // Call /api/defineHP first
-      const hyperparameters = {
-        max_depth: safeParseInt(treeAttributes.maxDepth, 5),
-        min_node_split: safeParseInt(treeAttributes.minNodeSplit, 500),
-        min_leaf_size: safeParseInt(treeAttributes.minLeafSize, 100),
-        max_branches: safeParseInt(treeAttributes.maxBranches, 5),
-        criteria: treeAttributes.criteria,
-        unique_var: safeParseInt(treeAttributes.uniqueVar, 0),
-        monotonic: safeParseInt(treeAttributes.monotonicSplits, 0)
-      };
-      
-      await apiService.defineHyperparameters(hyperparameters);
-      
-      
+      await submitHyperparameters();
+
       // Then call /api/initTree
       await apiService.initTree();
       
@@ -363,7 +362,7 @@ const CreateTree = () => {
       console.error('Error building tree:', error);
       toast({
         title: "Error Building Tree",
-        description: "Failed to build the decision tree. Please try again.",
+        description: errorMessage(error, "Failed to build the decision tree. Please try again."),
         variant: "destructive",
       });
     } finally {
@@ -547,6 +546,7 @@ const CreateTree = () => {
                 onBulkDataTypeChange={handleBulkDataTypeChange}
                 isLoading={isLoadingDataTypes}
                 sampleData={uploadedData.sampleData}
+                dropReasons={dropReasons}
               />
             ) : (
               <Card className="shadow-card border-0">

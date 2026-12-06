@@ -10,7 +10,13 @@ import {
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
-import { apiService } from '@/services/api';
+import { apiService, errorMessage } from '@/services/api';
+import { formatEventRate } from '@/lib/tree-utils';
+import {
+  MISSING_VALUE, binValues, categoricalSplitsForApi, isMissingOnlyBin, setMissingSeparate,
+} from './categoricalBins';
+
+const MAX_BRANCHES = 9;
 import { useToast } from '@/hooks/use-toast';
 import EditCategoricalBinsDialog from './EditCategoricalBinsDialog';
 
@@ -18,10 +24,10 @@ interface CategoricalSplitData {
   all_records: number;
   event_rate: number;
   events: number;
-  list_values: string[];
-  lower_bound: number;
+  list_values: string[] | string;
+  lower_bound: number | null;
   missing: boolean;
-  upper_bound: number;
+  upper_bound: number | null;
   variable: string;
 }
 
@@ -80,20 +86,14 @@ const CategoricalSplitsDialog: React.FC<CategoricalSplitsDialogProps> = ({
       
       // Transform the response into categorical bin format
       const bins: CategoricalBinData[] = response.best_split.map((split: CategoricalSplitData, index: number) => {
-        const binValues = Array.isArray(split.list_values) ? [...split.list_values] : [String(split.list_values)];
-        
-        // Add "Missing" to the values if this bin has missing=1
-        if (split.missing) {
-          binValues.push('Missing');
-        }
-        
+        // "Missing" appears once, also for the separate missing-only row.
         return {
           bin_number: index + 1,
-          values: binValues,
-          events: split.events,
-          event_rate: split.event_rate,
-          all_records: split.all_records,
-          hasMissing: split.missing
+          values: binValues(split.list_values, split.missing ? 1 : 0),
+          events: Number(split.events ?? 0),
+          event_rate: Number(split.event_rate ?? 0),
+          all_records: Number(split.all_records ?? 0),
+          hasMissing: Boolean(split.missing)
         };
       });
       
@@ -103,7 +103,7 @@ const CategoricalSplitsDialog: React.FC<CategoricalSplitsDialogProps> = ({
       console.error('Error fetching categorical splits:', error);
       toast({
         title: "Error",
-        description: "Failed to fetch categorical splits. Please try again.",
+        description: errorMessage(error, "Failed to fetch categorical splits. Please try again."),
         variant: "destructive",
       });
     } finally {
@@ -132,28 +132,46 @@ const CategoricalSplitsDialog: React.FC<CategoricalSplitsDialogProps> = ({
     });
   };
 
+  const hasMissingValue = categoricalBins.some(bin => bin.values.includes(MISSING_VALUE));
+  const missingSeparate = categoricalBins.some(isMissingOnlyBin);
+
+  // Re-fetch statistics for the current bins (stale responses are harmless: last write wins per call order).
+  const refreshStats = async (bins: CategoricalBinData[]) => {
+    setIsEvaluating(true);
+    try {
+      const response = await apiService.evalSplit(nodeNumber, variableName, categoricalSplitsForApi(bins));
+      setCategoricalBins(bins.map((bin, i) => ({
+        ...bin,
+        events: Number(response.eval_split[i]?.events ?? 0),
+        event_rate: Number(response.eval_split[i]?.event_rate ?? 0),
+        all_records: Number(response.eval_split[i]?.all_records ?? 0),
+      })));
+    } catch (error) {
+      toast({ title: "Error", description: errorMessage(error, "Failed to evaluate splits."), variant: "destructive" });
+    } finally {
+      setIsEvaluating(false);
+    }
+  };
+
+  const handleMissingSeparateChange = (separate: boolean) => {
+    const updated = setMissingSeparate(categoricalBins, separate);
+    setCategoricalBins(updated);
+    refreshStats(updated);
+  };
+
+  const branchError = categoricalBins.length > MAX_BRANCHES
+    ? `A node can have at most ${MAX_BRANCHES} branches (currently ${categoricalBins.length}). Merge some bins.`
+    : categoricalBins.length > 0 && categoricalBins.length < 2 ? 'A split needs at least two branches.' : null;
+
   const handleSubmit = async () => {
+    if (branchError) return;
     try {
       
       // First, delete any existing subtree
       await apiService.delSubTree(nodeNumber);
       
-      // Prepare the splits data for the API call
-      const splitsForAPI = categoricalBins.map((bin, index) => {
-        // Separate Missing from other values
-        const hasMissing = bin.values.includes('Missing');
-        const listValues = bin.values.filter(value => value !== 'Missing');
-        
-        return {
-          lower_bound: bin.bin_number - 1, // Convert to 0-based indexing
-          upper_bound: bin.bin_number,
-          list_values: listValues,
-          missing: hasMissing ? 1 : 0
-        };
-      });
-      
-      // Call the addNode API
-      const response = await apiService.addNode(nodeNumber, variableName, splitsForAPI);
+      // Call the addNode API (a bin holding only "Missing" becomes a separate missing node)
+      const response = await apiService.addNode(nodeNumber, variableName, categoricalSplitsForApi(categoricalBins));
       
       if (response.success) {
         toast({
@@ -176,7 +194,7 @@ const CategoricalSplitsDialog: React.FC<CategoricalSplitsDialogProps> = ({
       console.error('Error applying categorical force split:', error);
       toast({
         title: "Error",
-        description: "Failed to apply categorical force split. Please try again.",
+        description: errorMessage(error, "Failed to apply categorical force split. Please try again."),
         variant: "destructive",
       });
     }
@@ -208,10 +226,6 @@ const CategoricalSplitsDialog: React.FC<CategoricalSplitsDialogProps> = ({
     });
   };
 
-  const formatEventRate = (rate: number) => {
-    return (rate * 100).toFixed(1) + '%';
-  };
-
   return (
     <Dialog open={isOpen} onOpenChange={onClose}>
       <DialogContent className="sm:max-w-[1000px] max-h-[85vh] flex flex-col">
@@ -222,6 +236,19 @@ const CategoricalSplitsDialog: React.FC<CategoricalSplitsDialogProps> = ({
             Each bin contains specific categorical values with their event statistics.
           </DialogDescription>
         </DialogHeader>
+
+        {hasMissingValue && (
+          <label className="flex-shrink-0 flex items-center gap-2 text-sm font-medium cursor-pointer">
+            <input
+              type="checkbox"
+              className="h-4 w-4"
+              checked={missingSeparate}
+              disabled={isEvaluating}
+              onChange={(e) => handleMissingSeparateChange(e.target.checked)}
+            />
+            Keep missing values as a separate node
+          </label>
+        )}
 
         {/* Scrollable Content Area */}
         <div className="flex-1 overflow-hidden min-h-0">
@@ -325,13 +352,15 @@ const CategoricalSplitsDialog: React.FC<CategoricalSplitsDialogProps> = ({
           )}
         </div>
 
+        {branchError && <p className="flex-shrink-0 text-xs font-medium text-destructive">{branchError}</p>}
+
         <DialogFooter className="flex-shrink-0">
           <Button variant="outline" onClick={handleCancel}>
             Cancel
           </Button>
           <Button 
             onClick={handleSubmit} 
-            disabled={isLoading || categoricalBins.length === 0}
+            disabled={isLoading || isEvaluating || categoricalBins.length === 0 || !!branchError}
           >
             Apply Categorical Split
           </Button>

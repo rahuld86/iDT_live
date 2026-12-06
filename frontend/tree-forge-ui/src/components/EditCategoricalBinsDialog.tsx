@@ -12,7 +12,13 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/hooks/use-toast';
 import { Plus, Trash2, GripVertical } from 'lucide-react';
-import { apiService } from '@/services/api';
+import { apiService, errorMessage } from '@/services/api';
+import { formatEventRate } from '@/lib/tree-utils';
+import {
+  MISSING_VALUE, categoricalSplitsForApi, isMissingOnlyBin, setMissingSeparate,
+} from './categoricalBins';
+
+const MAX_BRANCHES = 9;
 
 interface CategoricalBin {
   bin_number: number;
@@ -62,28 +68,19 @@ const EditCategoricalBinsDialog: React.FC<EditCategoricalBinsDialogProps> = ({
     try {
       setIsEvaluating(true);
       
-      // Prepare the splits data for the API call
-      const splitsForAPI = binsToEvaluate.map((bin) => {
-        // Separate Missing from other values
-        const hasMissing = bin.values.includes('Missing');
-        const listValues = bin.values.filter(value => value !== 'Missing');
-        
-        return {
-          lower_bound: bin.bin_number - 1, // Convert to 0-based indexing
-          upper_bound: bin.bin_number,
-          list_values: listValues,
-          missing: hasMissing ? 1 : 0
-        };
-      });
-      
-      const response = await apiService.evalSplit(nodeNumber, variableName, splitsForAPI);
+      // Empty bins are not sent; their statistics are zero.
+      const filled = binsToEvaluate.filter(bin => bin.values.length > 0);
+      const response = filled.length > 0
+        ? await apiService.evalSplit(nodeNumber, variableName, categoricalSplitsForApi(filled))
+        : { eval_split: [] };
+      const statsFor = new Map(filled.map((bin, i) => [bin, response.eval_split[i]]));
       
       // Update the bins with new evaluation data
-      const updatedBins = binsToEvaluate.map((bin, index) => ({
+      const updatedBins = binsToEvaluate.map(bin => ({
         ...bin,
-        events: response.eval_split[index]?.events || 0,
-        event_rate: response.eval_split[index]?.event_rate || 0,
-        all_records: response.eval_split[index]?.all_records || 0
+        events: Number(statsFor.get(bin)?.events || 0),
+        event_rate: Number(statsFor.get(bin)?.event_rate || 0),
+        all_records: Number(statsFor.get(bin)?.all_records || 0)
       }));
       
       setEditedBins(updatedBins);
@@ -91,7 +88,7 @@ const EditCategoricalBinsDialog: React.FC<EditCategoricalBinsDialogProps> = ({
       console.error('Error evaluating splits:', error);
       toast({
         title: "Evaluation Error",
-        description: "Failed to update statistics. Please try again.",
+        description: errorMessage(error, "Failed to update statistics. Please try again."),
         variant: "destructive",
       });
     } finally {
@@ -186,6 +183,15 @@ const EditCategoricalBinsDialog: React.FC<EditCategoricalBinsDialogProps> = ({
     }
   };
 
+  const hasMissingValue = editedBins.some(bin => bin.values.includes(MISSING_VALUE));
+  const missingSeparate = editedBins.some(isMissingOnlyBin);
+
+  const handleMissingSeparateChange = (separate: boolean) => {
+    const updated = setMissingSeparate(editedBins, separate);
+    setEditedBins(updated);
+    evaluateSplits(updated);
+  };
+
   const handleSave = async () => {
     // Validate that all bins have at least one value
     const emptyBins = editedBins.filter(bin => bin.values.length === 0);
@@ -193,6 +199,15 @@ const EditCategoricalBinsDialog: React.FC<EditCategoricalBinsDialogProps> = ({
       toast({
         title: "Empty Bins Found",
         description: "Please ensure all bins contain at least one value or remove empty bins.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    if (editedBins.length < 2 || editedBins.length > MAX_BRANCHES) {
+      toast({
+        title: "Invalid Number of Bins",
+        description: `A split needs between 2 and ${MAX_BRANCHES} bins (currently ${editedBins.length}).`,
         variant: "destructive",
       });
       return;
@@ -208,22 +223,8 @@ const EditCategoricalBinsDialog: React.FC<EditCategoricalBinsDialogProps> = ({
       // First, delete any existing subtree
       await apiService.delSubTree(nodeNumber);
       
-      // Prepare the splits data for the API call
-      const splitsForAPI = renumberedBins.map((bin, index) => {
-        // Separate Missing from other values
-        const hasMissing = bin.values.includes('Missing');
-        const listValues = bin.values.filter(value => value !== 'Missing');
-        
-        return {
-          lower_bound: bin.bin_number - 1, // Convert to 0-based indexing
-          upper_bound: bin.bin_number,
-          list_values: listValues,
-          missing: hasMissing ? 1 : 0
-        };
-      });
-      
-      // Call the addNode API
-      const response = await apiService.addNode(nodeNumber, variableName, splitsForAPI);
+      // Call the addNode API (a bin holding only "Missing" becomes a separate missing node)
+      const response = await apiService.addNode(nodeNumber, variableName, categoricalSplitsForApi(renumberedBins));
       
       if (response.success) {
         toast({
@@ -246,7 +247,7 @@ const EditCategoricalBinsDialog: React.FC<EditCategoricalBinsDialogProps> = ({
       console.error('Error updating categorical bins:', error);
       toast({
         title: "Error",
-        description: "Failed to update categorical bins. Please try again.",
+        description: errorMessage(error, "Failed to update categorical bins. Please try again."),
         variant: "destructive",
       });
     }
@@ -255,10 +256,6 @@ const EditCategoricalBinsDialog: React.FC<EditCategoricalBinsDialogProps> = ({
   const handleCancel = () => {
     setEditedBins([...bins]);
     onClose();
-  };
-
-  const formatEventRate = (rate: number) => {
-    return (rate * 100).toFixed(1) + '%';
   };
 
   return (
@@ -282,6 +279,17 @@ const EditCategoricalBinsDialog: React.FC<EditCategoricalBinsDialogProps> = ({
               Drag values between bins to reorganize them
             </span>
           </div>
+          {hasMissingValue && (
+            <label className="flex items-center gap-2 text-sm font-medium cursor-pointer">
+              <input
+                type="checkbox"
+                className="h-4 w-4"
+                checked={missingSeparate}
+                onChange={(e) => handleMissingSeparateChange(e.target.checked)}
+              />
+              Keep missing values as a separate node
+            </label>
+          )}
         </div>
 
         {/* Bins Grid */}

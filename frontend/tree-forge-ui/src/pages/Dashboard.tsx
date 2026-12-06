@@ -5,7 +5,7 @@ import { useNavigate } from "react-router-dom";
 import { useState } from "react";
 import ImportTreeDialog from "@/components/ImportTreeDialog";
 import LoadingSpinner from "@/components/LoadingSpinner";
-import { apiService } from "@/services/api";
+import { apiService, errorMessage } from "@/services/api";
 import { useToast } from "@/hooks/use-toast";
 
 const Dashboard = () => {
@@ -46,9 +46,12 @@ const Dashboard = () => {
           } 
         });
         
+        const renames = Object.entries(response.column_renames || {});
         toast({
           title: "Success",
-          description: "CSV data imported successfully!",
+          description: renames.length > 0
+            ? `CSV data imported. Renamed columns that clash with internal names: ${renames.map(([a, b]) => `"${a}" → "${b}"`).join(', ')}.`
+            : "CSV data imported successfully!",
         });
       } else {
         // For JSON files, navigate directly to tree visualization
@@ -69,8 +72,13 @@ const Dashboard = () => {
       console.error('Error importing tree:', error);
       toast({
         title: "Import Error",
-        description: "Failed to import tree. Please check the file and try again.",
+        description: (
+          <div className="max-h-64 overflow-y-auto whitespace-pre-line text-sm">
+            {errorMessage(error, "Failed to import tree. Please check the file and try again.")}
+          </div>
+        ),
         variant: "destructive",
+        duration: 20000,
       });
     } finally {
       setIsLoading(false);

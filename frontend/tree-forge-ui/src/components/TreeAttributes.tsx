@@ -39,13 +39,15 @@ const TreeAttributes = ({ attributes, onAttributeChange, regressionFlag = 0 }: T
                     <HelpCircle className="h-4 w-4 text-muted-foreground cursor-help" />
                   </TooltipTrigger>
                   <TooltipContent>
-                    <p>How may layers should the tree contain (Root node is layer 0)</p>
+                    <p>How many layers the tree may contain below the root (root node is layer 0). Between 1 and 12.</p>
                   </TooltipContent>
                 </Tooltip>
               </div>
               <Input
                 id="max-depth"
                 type="number"
+                min={1}
+                max={12}
                 value={attributes.maxDepth}
                 onChange={(e) => onAttributeChange('maxDepth', e.target.value)}
                 placeholder="5"
@@ -60,13 +62,14 @@ const TreeAttributes = ({ attributes, onAttributeChange, regressionFlag = 0 }: T
                     <HelpCircle className="h-4 w-4 text-muted-foreground cursor-help" />
                   </TooltipTrigger>
                   <TooltipContent>
-                    <p>If the number of records in a node is lower than this, the node will not get split</p>
+                    <p>Nodes with fewer records than this are not split further by auto-build / auto-train. Should be at least 2 × Min Leaf Size.</p>
                   </TooltipContent>
                 </Tooltip>
               </div>
               <Input
                 id="min-node-split"
                 type="number"
+                min={2}
                 value={attributes.minNodeSplit}
                 onChange={(e) => onAttributeChange('minNodeSplit', e.target.value)}
                 placeholder="500"
@@ -81,13 +84,14 @@ const TreeAttributes = ({ attributes, onAttributeChange, regressionFlag = 0 }: T
                     <HelpCircle className="h-4 w-4 text-muted-foreground cursor-help" />
                   </TooltipTrigger>
                   <TooltipContent>
-                    <p>Minimum number of records that a leaf should contain</p>
+                    <p>Minimum number of records each branch of an automatic split must contain.</p>
                   </TooltipContent>
                 </Tooltip>
               </div>
               <Input
                 id="min-leaf-size"
                 type="number"
+                min={1}
                 value={attributes.minLeafSize}
                 onChange={(e) => onAttributeChange('minLeafSize', e.target.value)}
                 placeholder="100"
@@ -102,13 +106,15 @@ const TreeAttributes = ({ attributes, onAttributeChange, regressionFlag = 0 }: T
                     <HelpCircle className="h-4 w-4 text-muted-foreground cursor-help" />
                   </TooltipTrigger>
                   <TooltipContent>
-                    <p>Maximum number of branches that a node can be split into</p>
+                    <p>Maximum number of branches an automatic split may create. Between 2 and 9.</p>
                   </TooltipContent>
                 </Tooltip>
               </div>
               <Input
                 id="max-branches"
                 type="number"
+                min={2}
+                max={9}
                 value={attributes.maxBranches}
                 onChange={(e) => onAttributeChange('maxBranches', e.target.value)}
                 placeholder="5"
@@ -123,7 +129,7 @@ const TreeAttributes = ({ attributes, onAttributeChange, regressionFlag = 0 }: T
                     <HelpCircle className="h-4 w-4 text-muted-foreground cursor-help" />
                   </TooltipTrigger>
                   <TooltipContent>
-                    <p>How the splits are decided</p>
+                    <p>How the best grouping of bins is chosen: lowest weighted Entropy or Gini impurity (classification), lowest RMSE (regression).</p>
                   </TooltipContent>
                 </Tooltip>
               </div>
@@ -157,7 +163,7 @@ const TreeAttributes = ({ attributes, onAttributeChange, regressionFlag = 0 }: T
                     <HelpCircle className="h-4 w-4 text-muted-foreground cursor-help" />
                   </TooltipTrigger>
                   <TooltipContent>
-                    <p>1 if you don't want the same variable to repeat in the same branch. 0 if you don't care</p>
+                    <p>1 = a variable is not reused further down the same branch (auto-build, auto-train and Find Split). 0 = no restriction.</p>
                   </TooltipContent>
                 </Tooltip>
               </div>
@@ -180,7 +186,7 @@ const TreeAttributes = ({ attributes, onAttributeChange, regressionFlag = 0 }: T
                     <HelpCircle className="h-4 w-4 text-muted-foreground cursor-help" />
                   </TooltipTrigger>
                   <TooltipContent>
-                    <p>1 if the splits should rank order</p>
+                    <p>1 = automatic splits must rank order (event rate / average strictly rising or falling across bins; the separate Missing bin is ignored). 0 = no restriction.</p>
                   </TooltipContent>
                 </Tooltip>
               </div>

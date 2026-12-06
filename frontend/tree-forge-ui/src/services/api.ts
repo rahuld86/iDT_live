@@ -18,6 +18,52 @@ export interface ApiError {
   status?: number;
 }
 
+/** Error raised for non-2xx responses; `message` is the server's own explanation. */
+export class ApiRequestError extends Error {
+  status: number;
+  problems: string[];
+
+  constructor(status: number, message: string, problems: string[] = []) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+    this.problems = problems;
+  }
+}
+
+const toApiError = (status: number, body: string): ApiRequestError => {
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed && typeof parsed.error === 'string') {
+      return new ApiRequestError(status, parsed.error, Array.isArray(parsed.problems) ? parsed.problems : []);
+    }
+  } catch {
+    // not JSON - fall through
+  }
+  return new ApiRequestError(status, `HTTP error! status: ${status}, message: ${body}`);
+};
+
+/** Readable message for any thrown value (used in toasts). */
+export const errorMessage = (error: unknown, fallback = 'Something went wrong. Please try again.'): string => {
+  if (error instanceof ApiRequestError) return error.message;
+  if (error instanceof Error) {
+    if (error.message.includes('Failed to fetch')) return 'Cannot connect to the server. Please make sure the backend is running.';
+    return error.message || fallback;
+  }
+  return fallback;
+};
+
+export interface UploadResponseWithRenames extends UploadResponse {
+  column_renames?: Record<string, string>;
+}
+
+export interface VariableInfo {
+  var_type: 'numerical' | 'categorical';
+  missing_count: number;
+  missing_event_rate: number;
+  node_count: number;
+}
+
 class ApiService {
   // Helper methods to get and clear auth token
   private getAuthToken(): string | null {
@@ -80,7 +126,7 @@ class ApiService {
       if (!response.ok) {
         const errorText = await response.text();
         console.error(`HTTP error response:`, errorText);
-        throw new Error(`HTTP error! status: ${response.status}, message: ${errorText}`);
+        throw toApiError(response.status, errorText);
       }
 
       let data;
@@ -101,10 +147,10 @@ class ApiService {
     }
   }
 
-  async uploadFile(file: File | string): Promise<UploadResponse> {
+  async uploadFile(file: File | string): Promise<UploadResponseWithRenames> {
     if (typeof file === 'string') {
       // Handle URL case - send the URL as file path
-      return this.makeRequest<UploadResponse>('/upload', {
+      return this.makeRequest<UploadResponseWithRenames>('/upload', {
         method: 'POST',
         body: JSON.stringify({ file: file }),
       });
@@ -141,7 +187,7 @@ class ApiService {
       if (!response.ok) {
         const errorText = await response.text();
         console.error(`File upload error response:`, errorText);
-        throw new Error(`HTTP error! status: ${response.status}, message: ${errorText}`);
+        throw toApiError(response.status, errorText);
       }
       
       let data;
@@ -172,6 +218,19 @@ class ApiService {
     });
   }
 
+  async getDropSuggestions(): Promise<{ suggestions: Record<string, string> }> {
+    return this.makeRequest<{ suggestions: Record<string, string> }>('/getDropSuggestions', {
+      method: 'GET',
+    });
+  }
+
+  async variableInfo(nodeNumber: number, variable: string): Promise<VariableInfo> {
+    return this.makeRequest<VariableInfo>('/variableInfo', {
+      method: 'POST',
+      body: JSON.stringify({ node_number: nodeNumber, variable_name: variable }),
+    });
+  }
+
   async keepVariables(variables: Record<string, string>): Promise<{ columnsList: string[] }> {
     return this.makeRequest<{ columnsList: string[] }>('/keepVar', {
       method: 'POST',
@@ -187,8 +246,8 @@ class ApiService {
     criteria: string;
     unique_var: number;
     monotonic: number;
-  }): Promise<typeof params> {
-    return this.makeRequest<typeof params>('/defineHP', {
+  }): Promise<typeof params & { warnings?: string[] }> {
+    return this.makeRequest<typeof params & { warnings?: string[] }>('/defineHP', {
       method: 'POST',
       body: JSON.stringify(params),
     });
@@ -252,11 +311,11 @@ class ApiService {
     event_rate: number; 
     events: number; 
     list_values: string[]; 
-    lower_bound: number; 
+    lower_bound: number | null; 
     missing: boolean; 
-    upper_bound: number; 
+    upper_bound: number | null; 
     variable: string; 
-  }> }> {
+  }> } & Partial<VariableInfo>> {
     return this.makeRequest<{ best_split: Array<{ 
       all_records: number; 
       event_rate: number; 
@@ -266,13 +325,13 @@ class ApiService {
       missing: boolean; 
       upper_bound: number; 
       variable: string; 
-    }> }>('/bestSplit', {
+    }> } & Partial<VariableInfo>>('/bestSplit', {
       method: 'POST',
       body: JSON.stringify({ node_number: nodeNumber, variable_name: variable }),
     });
   }
 
-  async evalSplit(nodeNumber: number, variable: string, splits: Array<{ lower_bound: number; upper_bound: number; list_values?: string | string[]; missing?: number }>): Promise<{ eval_split: Array<{ 
+  async evalSplit(nodeNumber: number, variable: string, splits: Array<{ lower_bound: number | null; upper_bound: number | null; list_values?: string | string[]; missing?: number }>): Promise<{ eval_split: Array<{ 
     all_records: number; 
     event_rate: number; 
     events: number; 
@@ -301,7 +360,7 @@ class ApiService {
     });
   }
 
-  async addNode(nodeNumber: number, variable: string, splits: Array<{ lower_bound: number; upper_bound: number; list_values?: string | string[]; missing?: number }>): Promise<{ success: boolean; message: string }> {
+  async addNode(nodeNumber: number, variable: string, splits: Array<{ lower_bound: number | null; upper_bound: number | null; list_values?: string | string[]; missing?: number }>): Promise<{ success: boolean; message: string }> {
     return this.makeRequest<{ success: boolean; message: string }>('/addNode', {
       method: 'POST',
       body: JSON.stringify({ 
@@ -434,10 +493,10 @@ class ApiService {
     });
   }
 
-  async importTree(file: File | string): Promise<{ node_master: any }> {
+  async importTree(file: File | string): Promise<any> {
     if (typeof file === 'string') {
       // Handle URL case - send the URL as file name
-      return this.makeRequest<{ node_master: any }>('/importTree', {
+      return this.makeRequest<any>('/importTree', {
         method: 'POST',
         body: JSON.stringify({ file_name: file }),
       });
@@ -472,7 +531,7 @@ class ApiService {
       
       if (!response.ok) {
         const errorText = await response.text();
-        throw new Error(`HTTP error! status: ${response.status}, message: ${errorText}`);
+        throw toApiError(response.status, errorText);
       }
       
       const responseText = await response.text();

@@ -106,13 +106,9 @@ const ForceSplitDialog: React.FC<ForceSplitDialogProps> = ({
   // Function to determine if a variable is categorical
   const isCategoricalVariable = async (variableName: string): Promise<boolean> => {
     try {
-      const response = await apiService.bestSplit(nodeNumber, variableName);
-      // Check if the first split has list_values as an array
-      if (response.best_split && response.best_split.length > 0) {
-        const firstSplit = response.best_split[0];
-        return Array.isArray(firstSplit.list_values);
-      }
-      return false;
+      // Use the declared variable type, not the shape of the split labels.
+      const info = await apiService.variableInfo(nodeNumber, variableName);
+      return info.var_type === 'categorical';
     } catch (error) {
       console.error('Error determining variable type:', error);
       return false;

@@ -1,5 +1,5 @@
 import { Button } from "@/components/ui/button";
-import { indexChildren } from "@/lib/tree-utils";
+import { buildFullRules, indexChildren } from "@/lib/tree-utils";
 import { AppHeaderActions } from "@/components/AppLayout";
 import { Card, CardContent } from "@/components/ui/card";
 import { ZoomIn, ZoomOut, Palette, Camera, Download, Code, ChevronDown, FileText, Database, BarChart3, Save } from "lucide-react";
@@ -470,19 +470,23 @@ FROM your_table;
     // Generate CSV content
     let csvContent = headers.join(',') + '\n';
 
+    // node_rule is the full path from the root: every ancestor's rule joined with AND.
+    const fullRules = buildFullRules(nodeMaster);
+    const csvText = (value: unknown) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+
     // Add data rows
     terminalNodes.forEach(node => {
       const row = [
         node.node_number,
-        `"${node.variable || ''}"`,
+        csvText(node.variable),
         node.lower_bound !== null && node.lower_bound !== 'Parent' ? node.lower_bound : '',
         node.upper_bound !== null && node.upper_bound !== 'Parent' ? node.upper_bound : '',
-        `"${Array.isArray(node.list_values) ? node.list_values.join(',') : (node.list_values || '')}"`,
-        `"${node.node_rule || ''}"`,
+        csvText(Array.isArray(node.list_values) ? node.list_values.join(',') : node.list_values),
+        csvText(fullRules.get(node.node_number) || node.node_rule),
         node.missing ? '1' : '0',
         node.count,
         node.event_rate,
-        `"${node.node_label || ''}"`
+        csvText(node.node_label)
       ];
       csvContent += row.join(',') + '\n';
     });
@@ -564,7 +568,18 @@ FROM your_table;
   const fetchRegressionFlag = async () => {
     try {
       const diagnostics = await apiService.getImportDiagnostics();
-      setRegressionFlag(diagnostics.hyperparameters.regression_flag || 0);
+      const hp = diagnostics.hyperparameters as typeof diagnostics.hyperparameters & { regression_flag?: number };
+      setRegressionFlag(hp.regression_flag || 0);
+      // Show the tree's real attributes (not the defaults) in "Modify Tree Attributes".
+      setTreeAttributes({
+        maxDepth: String(hp.max_depth ?? 5),
+        minNodeSplit: String(hp.min_node_split ?? 500),
+        minLeafSize: String(hp.min_leaf_size ?? 100),
+        maxBranches: String(hp.max_branches ?? 5),
+        criteria: String(hp.criteria ?? 'entropy'),
+        uniqueVar: String(hp.unique_var ?? 0),
+        monotonicSplits: String(hp.monotonic ?? 0),
+      });
     } catch (error) {
       console.error('Error fetching regression flag:', error);
       // Default to classification if we can't fetch the flag

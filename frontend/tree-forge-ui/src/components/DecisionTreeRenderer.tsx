@@ -1,13 +1,40 @@
 import React, { useMemo, useState, useEffect } from 'react';
 import { Card, CardContent } from '@/components/ui/card';
-import { hierarchy } from 'd3-hierarchy';
+import { hierarchy, tree as d3Tree } from 'd3-hierarchy';
 import { NodeMasterData, ColorConfig } from '@/types';
 import TreeNodeContextMenu from './TreeNodeContextMenu';
 import ForceSplitDialog from './ForceSplitDialog';
 import EditSplitDialog from './EditSplitDialog';
 import AddLabelDialog from './AddLabelDialog';
-import { apiService } from '@/services/api';
-import { formatContinuousRange, indexChildren, truncateText } from '@/lib/tree-utils';
+import { apiService, errorMessage } from '@/services/api';
+import { useToast } from '@/hooks/use-toast';
+import { formatContinuousBound, formatContinuousRange, formatEventRate, indexChildren, truncateText } from '@/lib/tree-utils';
+
+// Node card footprint and spacing. The tidy-tree layout guarantees at least
+// H_GAP between any two nodes on the same level, so nodes never overlap.
+const NODE_WIDTH = 200;
+const NODE_HEIGHT = 120;
+const H_GAP = 40;          // horizontal gap between neighbouring nodes
+const LEVEL_GAP = 60;      // vertical gap between levels (expand button + connector)
+const LEVEL_HEIGHT = NODE_HEIGHT + LEVEL_GAP;
+const PADDING = 40;
+
+/** Human-readable branch condition for a node, matching the rule actually applied. */
+const describeBranch = (node: NodeMasterData): string => {
+  const missingOnly = node.missing === 1 && (node.lower_bound === null || node.lower_bound === undefined
+    || node.upper_bound === null || node.upper_bound === undefined);
+  if (missingOnly) return 'Missing only';
+  const withMissing = (text: string) => (node.missing === 1 ? `${text}, Missing` : text);
+  if (Array.isArray(node.list_values)) return withMissing(node.list_values.join(', '));
+  const lower = formatContinuousBound(node.lower_bound);
+  const upper = formatContinuousBound(node.upper_bound);
+  const branch = String(node.node_branch ?? '').trim();
+  if (branch.startsWith('<=') && upper !== null) return withMissing(`≤ ${upper}`);
+  if (branch.startsWith('>') && lower !== null) return withMissing(`> ${lower}`);
+  const range = formatContinuousRange(node.lower_bound, node.upper_bound);
+  if (range) return withMissing(`(${lower}, ${upper}]`);
+  return withMissing(node.list_values ? String(node.list_values) : '');
+};
 
 interface TreeNode {
   data: NodeMasterData;
@@ -35,6 +62,12 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
   onTreeRefresh,
   regressionFlag = 0
 }) => {
+  const { toast } = useToast();
+  const reportError = (title: string, error: unknown) => {
+    console.error(title, error);
+    toast({ title, description: errorMessage(error), variant: 'destructive' });
+  };
+
   // Context menu state
   const [contextMenu, setContextMenu] = useState<{
     isOpen: boolean;
@@ -204,8 +237,7 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
           const trainResponse = await apiService.autoTrainSubTree(contextMenu.nodeNumber);
           
         } catch (error) {
-          console.error('Error during auto train:', error);
-          // TODO: Show error message to user
+          reportError('Auto train failed', error);
         } finally {
           // Always refresh the tree data to show the new structure
           if (onTreeRefresh) {
@@ -220,8 +252,7 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
           const findSplitResponse = await apiService.findSplit(contextMenu.nodeNumber);
           
         } catch (error) {
-          console.error('Error during find split:', error);
-          // TODO: Show error message to user
+          reportError('Find split failed', error);
         } finally {
           // Always refresh the tree data to show the updated structure
           if (onTreeRefresh) {
@@ -267,8 +298,7 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
           const delResponse = await apiService.delSubTree(contextMenu.nodeNumber);
           
         } catch (error) {
-          console.error('Error during delete sub tree:', error);
-          // TODO: Show error message to user
+          reportError('Delete subtree failed', error);
         } finally {
           // Always refresh the tree data to show the updated structure
           if (onTreeRefresh) {
@@ -298,8 +328,7 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
           const copyNodeResponse = await apiService.copyNode(copiedNodeNumber, contextMenu.nodeNumber);
           
         } catch (error) {
-          console.error('Error during paste sub tree:', error);
-          // TODO: Show error message to user
+          reportError('Paste subtree failed', error);
         } finally {
           // Always refresh the tree data to show the updated structure
           if (onTreeRefresh) {
@@ -405,145 +434,25 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
     return buildTree(rootNode);
   }, [nodeMaster, expandedNodes, childrenByParent]);
 
-  // Use recursive subtree layout with dedicated space allocation
+  // Tidy-tree (Reingold-Tilford) layout: compact, and neighbouring nodes on a level
+  // are always at least NODE_WIDTH + H_GAP apart centre-to-centre, so they never overlap.
   const layoutData = useMemo(() => {
     if (!treeStructure) return null;
-
-    // Create d3 hierarchy
     const root = hierarchy(treeStructure, d => d.children);
-    
-    const nodeWidth = 200;
-    const nodeHeight = 120;
-    const minSeparation = 300; // Generous separation - space is not a concern
-    const levelHeight = 200; // Vertical spacing between levels
-    
-    // Recursive function to calculate subtree widths and assign positions
-    const calculateSubtreeLayout = (node: any, startX: number, level: number): number => {
-      if (!node.children || node.children.length === 0) {
-        // Leaf node - just position it
-        node.x = startX;
-        node.y = level * levelHeight;
-        return nodeWidth;
-      }
-      
-      // Calculate total width needed for all children
-      let totalChildrenWidth = 0;
-      const childWidths: number[] = [];
-      
-      // First pass: calculate width needed for each child subtree
-      for (let i = 0; i < node.children.length; i++) {
-        const childWidth = calculateSubtreeLayout(
-          node.children[i], 
-          startX + totalChildrenWidth, 
-          level + 1
-        );
-        childWidths.push(childWidth);
-        totalChildrenWidth += childWidth;
-        
-        // Add separation between children (except for the last one)
-        if (i < node.children.length - 1) {
-          totalChildrenWidth += minSeparation;
-        }
-      }
-      
-      // Position the current node in the center of its children
-      const childrenStartX = startX;
-      const childrenEndX = startX + totalChildrenWidth;
-      node.x = (childrenStartX + childrenEndX) / 2;
-      node.y = level * levelHeight;
-      
-      return Math.max(nodeWidth, totalChildrenWidth);
-    };
-    
-    // Calculate the total width needed for the entire tree
-    const totalTreeWidth = calculateSubtreeLayout(root, 0, 0);
-    
-    // Now perform bottom-to-top spacing adjustment
-    const maxDepth = root.height;
-    const allNodes = root.descendants();
-    const levelGroups: any[][] = Array.from({ length: maxDepth + 1 }, () => []);
-    
-    // Group nodes by depth (bottom to top)
-    for (const node of allNodes) levelGroups[node.depth].push(node);
-    
-    // Bottom-to-top pass: adjust spacing starting from leaf nodes
-    for (let level = maxDepth; level >= 0; level--) {
-      const levelNodes = levelGroups[level];
-      
-      if (levelNodes.length > 1) {
-        // Sort nodes by x position
-        levelNodes.sort((a, b) => (a.x || 0) - (b.x || 0));
-        
-        // Ensure minimum separation between all nodes at this level
-        for (let i = 1; i < levelNodes.length; i++) {
-          const prevNode = levelNodes[i - 1];
-          const currentNode = levelNodes[i];
-          const currentX = currentNode.x || 0;
-          const prevX = prevNode.x || 0;
-          const requiredX = prevX + minSeparation;
-          
-          if (currentX < requiredX) {
-            // Shift this node and all nodes to its right
-            const shiftAmount = requiredX - currentX;
-            for (let j = i; j < levelNodes.length; j++) {
-              levelNodes[j].x = (levelNodes[j].x || 0) + shiftAmount;
-            }
-          }
-        }
-        
-        // If this level has children, propagate the spacing changes upward
-        if (level > 0) {
-          const parentLevel = level - 1;
-          const parentNodes = levelGroups[parentLevel];
-          
-          // Recalculate parent positions based on their children's new positions
-          parentNodes.forEach(parent => {
-            if (parent.children && parent.children.length > 0) {
-              const children = parent.children;
-              const leftmostChild = Math.min(...children.map(c => c.x || 0));
-              const rightmostChild = Math.max(...children.map(c => c.x || 0));
-              parent.x = (leftmostChild + rightmostChild) / 2;
-            }
-          });
-        }
-      }
-    }
-    
-    // Final pass: ensure no overlaps with generous spacing
-    for (let i = 0; i < allNodes.length; i++) {
-      for (let j = i + 1; j < allNodes.length; j++) {
-        const node1 = allNodes[i];
-        const node2 = allNodes[j];
-        
-        if (node1.x !== undefined && node1.y !== undefined && 
-            node2.x !== undefined && node2.y !== undefined) {
-          
-          const dx = Math.abs(node1.x - node2.x);
-          const dy = Math.abs(node1.y - node2.y);
-          
-          // Check if nodes are too close (considering node dimensions)
-          if (dx < minSeparation && dy < (nodeHeight + 100)) {
-            // Adjust the rightmost node
-            if (node1.x > node2.x) {
-              node1.x = node2.x + minSeparation;
-            } else {
-              node2.x = node1.x + minSeparation;
-            }
-          }
-        }
-      }
-    }
-
+    d3Tree<TreeNode>()
+      .nodeSize([NODE_WIDTH + H_GAP, LEVEL_HEIGHT])
+      .separation(() => 1)(root);
+    // Renderer uses x as the node's left edge.
+    root.each(node => {
+      node.x = (node.x ?? 0) - NODE_WIDTH / 2;
+    });
     return root;
   }, [treeStructure]);
 
-  // Calculate SVG dimensions based on layout
+  // SVG size hugs the tree; small trees are centred instead of being stretched.
   const svgDimensions = useMemo(() => {
-    if (!layoutData) return { width: 800, height: 600 };
-
-    // Get bounds from layout
+    if (!layoutData) return { width: 800, height: 600, offsetX: 0, offsetY: 0 };
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-
     layoutData.each(node => {
       if (node.x !== undefined && node.y !== undefined) {
         minX = Math.min(minX, node.x);
@@ -552,24 +461,15 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
         maxY = Math.max(maxY, node.y);
       }
     });
-
-    // Add generous padding - space is not a concern
-    const padding = 200;
-    const nodeWidth = 200;
-    const nodeHeight = 120;
-
-    // Calculate dimensions with plenty of space
-    const contentWidth = maxX - minX + nodeWidth;
-    const contentHeight = maxY - minY + nodeHeight;
-    
-    const width = Math.max(1500, contentWidth + (padding * 2));
-    const height = Math.max(1000, contentHeight + (padding * 2));
-
+    const contentWidth = maxX - minX + NODE_WIDTH;
+    const contentHeight = maxY - minY + NODE_HEIGHT + 40; // room for the expand button
+    const width = Math.max(1000, contentWidth + PADDING * 2);
+    const height = Math.max(560, contentHeight + PADDING * 2);
     return {
       width,
       height,
-      offsetX: -minX + padding,
-      offsetY: -minY + padding
+      offsetX: -minX + (width - contentWidth) / 2,
+      offsetY: -minY + PADDING,
     };
   }, [layoutData]);
 
@@ -585,18 +485,17 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
           if (node.x !== undefined && node.y !== undefined && 
               child.x !== undefined && child.y !== undefined) {
             
-            const startX = node.x + svgDimensions.offsetX + 100; // Center of parent
-            const startY = node.y + svgDimensions.offsetY + 120; // Bottom of parent
-            const endX = child.x + svgDimensions.offsetX + 100; // Center of child
+            const startX = node.x + svgDimensions.offsetX + NODE_WIDTH / 2; // Center of parent
+            const startY = node.y + svgDimensions.offsetY + NODE_HEIGHT; // Bottom of parent
+            const endX = child.x + svgDimensions.offsetX + NODE_WIDTH / 2; // Center of child
             const endY = child.y + svgDimensions.offsetY; // Top of child
 
-            // Create stepped connection (L-shaped)
-            // First go down from parent, then horizontally, then down to child
-            const stepY = startY + 40; // Distance to step down from parent
+            // Create stepped connection (L-shaped): below the expand button, then across, then down
+            const stepY = startY + LEVEL_GAP - 18;
             const pathData = `M ${startX} ${startY} L ${startX} ${stepY} L ${endX} ${stepY} L ${endX} ${endY}`;
 
-                const parentData = node.data?.data || node.data;
-                const childData = child.data?.data || child.data;
+                const parentData = node.data.data;
+                const childData = child.data.data;
                 
                 connections.push(
                   <g key={`connection-${parentData?.node_number || 'unknown'}-${childData?.node_number || 'unknown'}`}>
@@ -631,12 +530,11 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
     const isExpanded = expandedNodes.has(nodeData.node_number);
     
     const eventRate = nodeData.event_rate || 0;
-    const eventRatePercent = (eventRate * 100).toFixed(1);
     const count = nodeData.count || 0;
     // Format the value based on regression flag
     const displayValue = regressionFlag === 1 
       ? eventRate.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-      : eventRatePercent + '%';
+      : formatEventRate(eventRate);
     const displayLabel = regressionFlag === 1 ? 'Average' : 'Event rate';
 
     const x = node.x + svgDimensions.offsetX;
@@ -656,40 +554,32 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
           className="drop-shadow-sm"
         />
 
-        {/* Keep the node number on the left, with an optional label on the right. */}
-        <text
-          x={x + 12} y={y + 22}
-          fontSize={12} fontWeight={600}
-          fill="#334155"
-        >
+        {/* Small node number on the left, with an optional label on the right. */}
+        <text x={x + 12} y={y + 15} fontSize={9} fontWeight={500} fill="#94a3b8">
           <title>{`Node ${nodeData.node_number}`}</title>
-          {truncateText(`Node ${nodeData.node_number}`, nodeData.node_label ? 80 : 176, 12)}
+          {`#${nodeData.node_number}`}
         </text>
         {nodeData.node_label && (
-          <text x={x + 188} y={y + 22} textAnchor="end" fontSize={11} fontWeight={600} fill="#800020">
+          <text x={x + 188} y={y + 15} textAnchor="end" fontSize={10} fontWeight={600} fill="#800020">
             <title>{nodeData.node_label}</title>
-            {truncateText(nodeData.node_label, 84, 11)}
+            {truncateText(nodeData.node_label, 140, 10)}
           </text>
         )}
 
-        {/* Keep the full variable and rule available in native SVG tooltips. */}
-        {nodeData.variable && nodeData.node_number !== 1 && (
-          <text x={x + 12} y={y + 43} fontSize={11} fontWeight={600} fill="#334155">
+        {/* Prominent variable name; full variable and rule stay available in native SVG tooltips. */}
+        {nodeData.node_number === 1 ? (
+          <text x={x + 12} y={y + 38} fontSize={15} fontWeight={700} fill="#1e293b">All records</text>
+        ) : nodeData.variable && (
+          <text x={x + 12} y={y + 38} fontSize={15} fontWeight={700} fill="#1e293b">
             <title>{nodeData.variable}</title>
-            {truncateText(String(nodeData.variable), 176, 11)}
+            {truncateText(String(nodeData.variable), 176, 15)}
           </text>
         )}
         {nodeData.variable && nodeData.node_number !== 1 && (() => {
-          const continuousRange = formatContinuousRange(nodeData.lower_bound, nodeData.upper_bound);
-          const rawList = nodeData.list_values
-            ? (Array.isArray(nodeData.list_values) ? nodeData.list_values.join(', ') : String(nodeData.list_values))
-            : '';
-          const rangeOrValues = continuousRange || rawList;
-          if (!rangeOrValues && nodeData.missing !== 1) return null;
-
-          const rule = `${nodeData.missing === 1 ? 'Missing' : ''}${nodeData.missing === 1 && rangeOrValues ? ', ' : ''}${rangeOrValues}`;
+          const rule = describeBranch(nodeData);
+          if (!rule) return null;
           return (
-            <text x={x + 12} y={y + 58} fontSize={10} fill="#64748b" className="cursor-help">
+            <text x={x + 12} y={y + 56} fontSize={10} fill="#64748b" className="cursor-help">
               <title>{`${nodeData.variable}: ${rule}`}</title>
               {truncateText(rule, 176, 10)}
             </text>
