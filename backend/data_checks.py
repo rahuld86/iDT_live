@@ -258,7 +258,8 @@ def suggest_drops(df, exclude=()):
         series = df[column]
         non_null = series.dropna()
         unique = non_null.nunique()
-        if unique <= 1:
+        # One value plus blanks still separates "value" from "missing": keep it.
+        if unique <= 1 and (non_null.empty or len(non_null) == len(series)):
             if non_null.empty:
                 suggestions[column] = "Zero variance: every value is missing"
             else:

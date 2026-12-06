@@ -417,3 +417,22 @@ def test_failed_url_download_is_a_400(app_client, monkeypatch):
         resp = client.post(path, json=body, headers=headers)
         assert resp.status_code == 400, resp.get_data(as_text=True)
         assert "Failed to download file from URL" in resp.get_json()["error"]
+
+
+def test_single_value_with_blanks_is_not_zero_variance():
+    df = pd.DataFrame({"flag": [1.0, None] * 10, "const": [0] * 20, "empty": [None] * 20})
+    sugg = suggest_drops(df)
+    assert "flag" not in sugg and "const" in sugg and "empty" in sugg
+
+
+def test_pure_node_becomes_leaf_instead_of_dividing_by_zero():
+    rng = np.random.default_rng(1)
+    n = 2000
+    df = pd.DataFrame({"x": rng.integers(0, 100, n).astype(float),
+                       "cat": rng.choice(["a", "b", "c"], n)})
+    df.loc[rng.random(n) < 0.1, "cat"] = np.nan
+    df["badflag"] = ((df["x"] > 80) & (rng.random(n) < 0.5)).astype(int)   # x <= 80 has no events
+    mapper = pd.DataFrame({"column_name": ["x", "cat"], "datatype": ["numerical", "categorical"]})
+    node_master, _ = util.build_tree(df, "badflag", 4, 50, 20, 4, mapper, 0, 0, 0)
+    pure = node_master[(node_master["events"] == 0)]
+    assert not pure.empty and (pure["leaf_flag"] == 1).all()

@@ -602,7 +602,7 @@ Then rerun the smoke test (step 11).
 
 **Rollback:** `git checkout $(cat ~/last-good-commit.txt)`, then rerun the backend and frontend commands above. The checkout stays pinned to that commit, so later pulls do nothing. When a fix has been pushed, return with `git checkout main && git pull --ff-only origin main`, then redeploy.
 
-`deploy.sh` keeps `.env`, `uploads/` and `df_store/`. Restarting the service clears only the in-process caches. Redis sessions and Parquet files survive.
+`deploy.sh` keeps `.env` and `df_store/`. Uploaded files are no longer stored on the server (see 14.2). Restarting the service clears only the in-process caches. Redis sessions and Parquet files survive.
 
 ### 14.1 Recreating the Python virtual environment
 
@@ -623,6 +623,67 @@ curl -fsS http://127.0.0.1:5000/api/health && echo
 If the instance has no Python 3.10–3.12 at all (not the case on Ubuntu 24.04),
 install `uv` with `curl -LsSf https://astral.sh/uv/install.sh | sh` and rerun
 `./deploy.sh`. It then creates a Python 3.12 venv through `uv`.
+
+### 14.2 Deploying the December 2026 update (data checks, split fixes, no stored uploads)
+
+This release changes both the backend and the frontend. It adds no new Python
+or npm packages and no new required `.env` settings.
+
+**1. On your PC: commit and push**
+
+```bash
+cd project_iDT_2
+git add -A
+git commit -m "Data checks, split fixes, compact tree UI, no stored uploads"
+git push origin main
+```
+
+**2. On the instance: pull, then deploy the backend and frontend**
+
+```bash
+cd ~/project_iDT_2
+git rev-parse --short HEAD > ~/last-good-commit.txt      # for rollback
+git pull --ff-only origin main
+
+# Backend
+cd ~/project_iDT_2/backend && ./deploy.sh && sudo systemctl restart decision-tree-api
+sudo systemctl status decision-tree-api --no-pager      # should say "active (running)"
+sleep 5 && curl -fsS http://127.0.0.1:5000/api/health && echo
+
+# Frontend
+cd ~/project_iDT_2/frontend/tree-forge-ui && npm ci && npm run build && test -s dist/index.html   && sudo rsync -a --delete dist/ /var/www/decision-tree/ && echo FRONTEND_DEPLOYED
+sudo chown -R root:root /var/www/decision-tree
+sudo find /var/www/decision-tree -type d -exec chmod 755 {} +
+sudo find /var/www/decision-tree -type f -exec chmod 644 {} +
+```
+
+If the restart fails with `Already running on PID ...`, a manually started
+Gunicorn is still running. Stop it, then restart the service:
+
+```bash
+cd ~/project_iDT_2/backend && ./stop.sh && sudo systemctl restart decision-tree-api
+```
+
+**3. Remove the old saved uploads.** Uploaded CSVs are now read from a
+temporary file and deleted straight away, so `backend/uploads/` is no longer
+used:
+
+```bash
+rm -rf ~/project_iDT_2/backend/uploads
+```
+
+**4. Check it in the browser** (hard-refresh with Ctrl+Shift+R), then run the smoke test (step 11):
+
+- Upload a CSV, set the target and build a tree. ID-like and zero-variance columns should be set to **Drop** (shown in red).
+- Import a saved tree JSON. The dialog now also asks for the CSV the tree was built on and lists the columns it must contain.
+
+**What changes for users**
+
+- Importing a saved tree needs its data CSV uploaded again. The import is rejected, with the reasons listed, if a column the tree uses is missing or a numerical column contains text. Extra columns are ignored.
+- Uploads are rejected, with the reasons listed, for blank or duplicate column names, spreadsheet-formula content (e.g. `=...`, `@SUM(...)`) or script content. Columns that clash with internal names (`count`, `sum`, `node_number`, ...) are renamed (`count_`, ...), and the rename is saved with the tree.
+- Optional: `ALLOW_PRIVATE_URLS=true` in `backend/.env` allows URL imports from private or internal addresses. They are blocked by default.
+
+**Rollback:** as in step 14: `git checkout $(cat ~/last-good-commit.txt)`, then rerun the backend and frontend commands above.
 
 ---
 

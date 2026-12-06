@@ -224,9 +224,15 @@ def add_bins(X, y, var_name):
             #df4["bins"] = df4["bins"].cat.reorder_categories(new_order, ordered=True)
             df4=df4.sort_values('bins').reset_index(drop=True)
         track = 2
+    # The appended "Missing" row makes these object dtype; keep them numeric.
+    df4['count']=pd.to_numeric(df4['count']).astype(float)
+    df4['sum']=pd.to_numeric(df4['sum']).astype(float)
     df4['non_events']=df4['count']-df4['sum']
-    df4['events_pct']=df4['sum']/df4['sum'].sum()
-    df4['nonevent_pct']=df4['non_events']/df4['non_events'].sum()
+    # A pure node (no events, or no non-events) has nothing to separate: IV is 0.
+    total_events=df4['sum'].sum()
+    total_non_events=df4['non_events'].sum()
+    df4['events_pct']=df4['sum']/total_events if total_events else 0.0
+    df4['nonevent_pct']=df4['non_events']/total_non_events if total_non_events else 0.0
     df4['woe']=df4.apply(lambda x: 0 if ((x['events_pct']== 0) or (x['nonevent_pct'] == 0)) else np.log(x['nonevent_pct']/x['events_pct']), axis=1)
     df4['for_iv']=(df4['nonevent_pct']-df4['events_pct'])*df4['woe']
     iv_calc=df4['for_iv'].sum()
@@ -731,6 +737,13 @@ def add_nodes(df, parent_node, max_depth, min_node_split, error, node_master, no
     return node_master_fn, node_datasets_fn
 
 def split_node(node_number, min_leaf_size, max_branches, max_depth, min_node_split, X_col, node_master, node_datasets, event_flag, mapper, regression_flag, monotonic, var_list, criteria='entropy'):
+    if regression_flag != 1:
+        row = node_master[node_master['node_number'] == node_number]
+        if not row.empty:
+            events, count = float(row['events'].iloc[0]), float(row['count'].iloc[0])
+            if events <= 0 or events >= count:
+                # Pure node (all events or no events): nothing to split, make it a leaf.
+                return add_nodes(None, node_number, max_depth, min_node_split, 1, node_master, node_datasets, event_flag, mapper)
     try:
         if regression_flag == 1:
             top_iv, iv_calc, df_iv, track, var_type, raw_data = calc_iv_regression(node_number, node_datasets, X_col, event_flag, mapper, var_list)
