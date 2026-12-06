@@ -3,15 +3,16 @@ import { Button } from "@/components/ui/button";
 import { Upload, Plus } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useState } from "react";
-import ImportTreeDialog from "@/components/ImportTreeDialog";
+import ImportTreeDialog, { TreeDataRequirement } from "@/components/ImportTreeDialog";
 import LoadingSpinner from "@/components/LoadingSpinner";
-import { apiService, errorMessage } from "@/services/api";
+import { ApiRequestError, apiService, errorMessage } from "@/services/api";
 import { useToast } from "@/hooks/use-toast";
 
 const Dashboard = () => {
   const navigate = useNavigate();
   const [showImportDialog, setShowImportDialog] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const [dataRequirement, setDataRequirement] = useState<TreeDataRequirement | null>(null);
   const { toast } = useToast();
 
   const handleCreateNew = () => {
@@ -22,14 +23,15 @@ const Dashboard = () => {
     setShowImportDialog(true);
   };
 
-  const handleImportTree = async (file: File | string) => {
+  const handleImportTree = async (file: File | string, dataFile?: File | string) => {
     try {
       setIsLoading(true);
-      // Call the API to import the tree
-      const response = await apiService.importTree(file);
+      // A saved tree is imported together with the CSV it was built on.
+      const response = await apiService.importTree(file, dataFile);
 
       // Close the dialog
       setShowImportDialog(false);
+      setDataRequirement(null);
       
       // Check if this is a CSV import (raw data)
       if (response.is_csv_import) {
@@ -70,6 +72,19 @@ const Dashboard = () => {
       
     } catch (error) {
       console.error('Error importing tree:', error);
+      if (error instanceof ApiRequestError && error.details?.needs_data_file) {
+        // Keep the dialog open and show which columns the data file must have.
+        setDataRequirement({
+          expectedColumns: error.details.expected_columns || [],
+          originalFileName: error.details.original_file_name,
+        });
+        toast({
+          title: "Data File Required",
+          description: "Please also provide the CSV data file this tree was built on.",
+          variant: "destructive",
+        });
+        return;
+      }
       toast({
         title: "Import Error",
         description: (
@@ -156,8 +171,9 @@ const Dashboard = () => {
       {/* Import Tree Dialog */}
       <ImportTreeDialog
         isOpen={showImportDialog}
-        onClose={() => setShowImportDialog(false)}
+        onClose={() => { setShowImportDialog(false); setDataRequirement(null); }}
         onImport={handleImportTree}
+        dataRequirement={dataRequirement}
       />
     </div>
     </>

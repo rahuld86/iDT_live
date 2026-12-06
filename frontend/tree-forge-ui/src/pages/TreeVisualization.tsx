@@ -472,7 +472,12 @@ FROM your_table;
 
     // node_rule is the full path from the root: every ancestor's rule joined with AND.
     const fullRules = buildFullRules(nodeMaster);
-    const csvText = (value: unknown) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+    // Quote text, and prefix ' to anything Excel could run as a formula (CSV injection).
+    const csvText = (value: unknown) => {
+      const text = String(value ?? '');
+      const safe = /^[\s]*[=+\-@]/.test(text) ? `'${text}` : text;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
 
     // Add data rows
     terminalNodes.forEach(node => {

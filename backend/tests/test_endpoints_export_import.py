@@ -245,8 +245,6 @@ def test_import_tree_json_config_populates_session_state(app_client):
     #    loads data, and write the config to a .json file on disk.
     csv_path = tmp_path / "reload_data.csv"
     csv_path.write_text(CSV_CONTENT)
-    config["file_name"] = str(csv_path)
-
     config_path = tmp_path / "tree_config.json"
     config_path.write_text(json.dumps(config))
 
@@ -257,9 +255,14 @@ def test_import_tree_json_config_populates_session_state(app_client):
     assert cleared.df_key is None
 
     # 3) Import the JSON tree config via the .json file path (JSON-config path).
+    # Without the data file the server asks for it (uploads are not kept).
+    resp = test_client.post("/api/importTree", json={"file_name": str(config_path)}, headers=auth_headers)
+    assert resp.status_code == 400
+    assert resp.get_json()["needs_data_file"] is True
+
     resp = test_client.post(
         "/api/importTree",
-        json={"file_name": str(config_path)},
+        json={"file_name": str(config_path), "data_file": str(csv_path)},
         headers=auth_headers,
     )
     assert resp.status_code == 200, resp.get_data(as_text=True)
@@ -309,7 +312,7 @@ def test_import_tree_json_config_missing_variable_returns_400(app_client):
 
     resp = test_client.post(
         "/api/importTree",
-        json={"file_name": str(config_path)},
+        json={"file_name": str(config_path), "data_file": str(csv_path)},
         headers=auth_headers,
     )
     assert resp.status_code == 400, resp.get_data(as_text=True)

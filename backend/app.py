@@ -8,8 +8,8 @@ import os
 import json
 import traceback
 from datetime import datetime
-import uuid
-from werkzeug.utils import secure_filename
+import tempfile
+from contextlib import contextmanager
 from util import (
     init_setup, build_tree, del_subtree, build_tree_node, split_node,
     find_var, best_split, eval_split, add_nodes, copy_node_wrapper,
@@ -306,6 +306,18 @@ def handle_storage_error(e):
     # Rejected input file -> 400 with every reason listed.
     if isinstance(e, CSVValidationError):
         return jsonify({"error": e.message, "problems": e.problems}), 400
+    if isinstance(e, DownloadError):
+        return handle_error(str(e), 400)
+    if isinstance(e, SourceNotFound):
+        return handle_error(str(e), 404)
+    if isinstance(e, DataFileRequired):
+        return jsonify({
+            "error": "Please upload the data file (CSV) this tree was built on. Uploaded data is not "
+                     "kept on the server. Expected columns: " + ', '.join(e.expected_columns),
+            "needs_data_file": True,
+            "expected_columns": e.expected_columns,
+            "original_file_name": e.file_name,
+        }), 400
 
     # Redis unreachable -> 503.
     if _REDIS_CONNECTION_ERRORS and isinstance(e, _REDIS_CONNECTION_ERRORS):
@@ -326,12 +338,11 @@ def handle_storage_error(e):
 # --------------------------------------------------------------------------- #
 # Data loading helpers shared by /api/upload and /api/importTree
 # --------------------------------------------------------------------------- #
-def _new_upload_path(name):
-    """Return a fresh path inside ./uploads; ``name`` is sanitized (no traversal)."""
-    upload_dir = os.path.join(os.getcwd(), 'uploads')
-    os.makedirs(upload_dir, exist_ok=True)
-    safe = secure_filename(name or '') or 'upload'
-    return os.path.join(upload_dir, f"{uuid.uuid4()}_{safe}")
+def _temp_path(suffix):
+    """A fresh temporary file path. Callers delete it when done (see local_source)."""
+    fd, path = tempfile.mkstemp(prefix='idt_', suffix=suffix)
+    os.close(fd)
+    return path
 
 
 def _local_candidates(file_name):
@@ -347,32 +358,102 @@ class SourceNotFound(Exception):
     pass
 
 
-def fetch_source(file_name, suffix):
-    """Make ``file_name`` (s3://, http(s):// or a local path) available locally.
+class DownloadError(ValueError):
+    """An S3 / URL source could not be fetched (reported to the client as 400)."""
 
-    Returns the local path. Raises ``SourceNotFound`` for a missing local file and
+
+@contextmanager
+def local_source(source, suffix):
+    """Yield a local path for ``source`` and delete any temporary copy afterwards.
+
+    ``source`` is an uploaded FileStorage, an ``s3://`` path, an ``http(s)://`` URL
+    or an existing local path. Uploads and downloads go to a temporary file that
+    is removed as soon as the data has been read: uploaded files are never kept
+    on the server. Raises ``SourceNotFound`` for a missing local file and
     ``ValueError`` (with a readable message) when a download fails.
     """
-    if is_s3_path(file_name):
-        file_path = _new_upload_path(f"s3_downloaded{suffix}")
-        try:
-            download_from_s3(file_name, file_path)
-        except Exception as e:
-            raise ValueError(f"Failed to download file from S3: {e}")
-        return file_path
-    if file_name.startswith(('http://', 'https://')):
-        file_path = _new_upload_path(f"downloaded{suffix}")
-        try:
-            response = fetch_public_url(file_name)
-        except Exception as e:
-            raise ValueError(f"Failed to download file from URL: {e}")
-        with open(file_path, 'wb') as f:
-            f.write(response.content)
-        return file_path
-    for candidate in _local_candidates(file_name):
-        if os.path.exists(candidate):
-            return candidate
-    raise SourceNotFound(f"File not found in any attempted paths: {_local_candidates(file_name)}")
+    temp = None
+    try:
+        if hasattr(source, 'save'):
+            temp = _temp_path(suffix)
+            source.save(temp)
+            yield temp
+        elif is_s3_path(source):
+            temp = _temp_path(suffix)
+            try:
+                download_from_s3(source, temp)
+            except Exception as e:
+                raise DownloadError(f"Failed to download file from S3: {e}")
+            yield temp
+        elif source.startswith(('http://', 'https://')):
+            temp = _temp_path(suffix)
+            try:
+                response = fetch_public_url(source)
+            except Exception as e:
+                raise DownloadError(f"Failed to download file from URL: {e}")
+            with open(temp, 'wb') as f:
+                f.write(response.content)
+            yield temp
+        else:
+            for candidate in _local_candidates(source):
+                if os.path.exists(candidate):
+                    yield candidate
+                    break
+            else:
+                raise SourceNotFound(f"File not found: {source}")
+    finally:
+        if temp and os.path.exists(temp):
+            os.remove(temp)
+
+
+def source_display_name(source):
+    """File name recorded with the tree (informational only; never re-read)."""
+    name = getattr(source, 'filename', None) or str(source)
+    return name if is_s3_path(name) or name.startswith(('http://', 'https://')) else os.path.basename(name)
+
+
+def load_csv_source(source, renames=None):
+    with local_source(source, '.csv') as path:
+        return load_validated_csv(path, renames=renames)
+
+
+def check_tree_columns(df, mapper_df, badflag, renames):
+    """Problems (list of str) if ``df`` lacks what the saved tree needs."""
+    original_of = {new: old for old, new in (renames or {}).items()}
+    shown = lambda col: original_of.get(col, col)
+    used = mapper_df[mapper_df['datatype'].isin(['numerical', 'categorical'])]
+    expected = list(used['column_name'])
+    if badflag:
+        expected.append(badflag)
+    problems = []
+    missing = [c for c in expected if c not in df.columns]
+    if missing:
+        problems.append(
+            "The data file is missing column(s) the tree was built with: "
+            + ', '.join(f"'{shown(c)}'" for c in missing)
+            + ". Columns found in the file: "
+            + ', '.join(f"'{shown(c)}'" for c in df.columns) + "."
+        )
+    for col in used[used['datatype'] == 'numerical']['column_name']:
+        if col in df.columns and not pd.api.types.is_numeric_dtype(df[col]):
+            values = df[col].dropna()
+            bad = values[pd.to_numeric(values, errors='coerce').isna()]
+            if not bad.empty:
+                examples = ', '.join(repr(str(v)) for v in bad.unique()[:3])
+                problems.append(
+                    f"Column '{shown(col)}' is numerical in the tree but has non-numeric value(s) "
+                    f"in the data file, e.g. {examples}."
+                )
+    return problems
+
+
+class DataFileRequired(Exception):
+    """A saved tree was imported without the CSV it was built on."""
+
+    def __init__(self, expected_columns, file_name):
+        self.expected_columns = expected_columns
+        self.file_name = file_name
+        super().__init__("data file required")
 
 
 def encode_target(target_values, regression_flag):
@@ -393,11 +474,11 @@ def encode_target(target_values, regression_flag):
     return target_values
 
 
-def store_uploaded_csv(sid, state, df, file_path, source, renames, extra=None):
+def store_uploaded_csv(sid, state, df, source, renames, extra=None):
     """Persist a freshly validated CSV on the session and build the upload response."""
     state.df_key = session_manager.set_dataframe(sid, state, "df", df)
-    state.file_name = file_path
-    state.original_data_source = source
+    state.file_name = source_display_name(source)
+    state.original_data_source = state.file_name
     state.column_renames = renames or {}
     session_manager.persist(sid, state)
     rows, columns = df.shape
@@ -505,17 +586,24 @@ def importTree():
         sid = session_id_from_jwt()
         state = session_manager.resolve(sid)
 
+        data_source = None  # the CSV the tree was built on (required for a tree)
         if 'file' in request.files:
             file = request.files['file']
             if file.filename == '':
                 return handle_error("No file selected", 400)
             if file.filename.lower().endswith('.csv'):
-                file_path = _new_upload_path(file.filename)
-                file.save(file_path)
-                df, renames = load_validated_csv(file_path)
-                return store_uploaded_csv(sid, state, df, file_path, file_path, renames,
+                df, renames = load_csv_source(file)
+                return store_uploaded_csv(sid, state, df, file, renames,
                                           extra={"is_csv_import": True})
-            data = json.loads(file.read().decode('utf-8'))
+            try:
+                data = json.loads(file.read().decode('utf-8-sig'))
+            except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                return handle_error(f"The tree file is not valid JSON: {e}", 400)
+            data_file = request.files.get('data')
+            if data_file is not None and data_file.filename:
+                if not data_file.filename.lower().endswith('.csv'):
+                    return handle_error("The data file must be a .csv file.", 400)
+                data_source = data_file
         else:
             data = request.get_json()
             if not data:
@@ -525,27 +613,53 @@ def importTree():
                 return handle_error(error_msg, 400)
 
             file_name = data.get("file_name")
-            is_csv = file_name.lower().endswith('.csv')
+            data_source = data.get("data_file") or None
             try:
-                file_path = fetch_source(file_name, '.csv' if is_csv else '.json')
+                if file_name.lower().endswith('.csv'):
+                    df, renames = load_csv_source(file_name)
+                    return store_uploaded_csv(sid, state, df, file_name, renames,
+                                              extra={"is_csv_import": True})
+                with local_source(file_name, '.json') as path:
+                    with open(path, "r", encoding="utf-8-sig") as f:
+                        data = json.load(f)
             except SourceNotFound as e:
                 return handle_error(str(e), 404)
-            except ValueError as e:
-                return handle_error(str(e), 400)
-
-            if is_csv:
-                df, renames = load_validated_csv(file_path)
-                return store_uploaded_csv(sid, state, df, file_path, file_name, renames,
-                                          extra={"is_csv_import": True})
-            with open(file_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            except json.JSONDecodeError as e:
+                return handle_error(f"The tree file is not valid JSON: {e}", 400)
 
         if not isinstance(data, dict) or 'node_master' not in data or 'mapper' not in data:
             return handle_error("The JSON file is not a saved decision tree (missing 'mapper' / 'node_master').", 400)
 
+        saved_renames = data.get("column_renames") or {}
+        if not isinstance(saved_renames, dict):
+            return handle_error("'column_renames' in the JSON file must be an object of old -> new names.", 400)
+        df_col_df = pd.DataFrame(data.get("mapper"))
+        if 'column_name' not in df_col_df.columns or 'datatype' not in df_col_df.columns:
+            return handle_error("The tree file's 'mapper' must list column_name and datatype.", 400)
+        badflag = data.get("badflag")
+        df_col_small = df_col_df[df_col_df['datatype'].isin(['numerical', 'categorical'])]
+
+        # Uploaded data is not kept on the server, so the user re-uploads the CSV
+        # the tree was built on. Without it, tell the client which columns we need.
+        if data_source is None:
+            original_of = {new: old for old, new in saved_renames.items()}
+            expected = [original_of.get(c, c) for c in list(df_col_small['column_name']) + ([badflag] if badflag else [])]
+            raise DataFileRequired(expected, data.get("file_name"))
+
+        # Renames recorded in the JSON are applied first so the mapper and node
+        # rules (which use the renamed columns) line up with the data.
+        try:
+            df, applied_renames = load_csv_source(data_source, renames=saved_renames)
+        except SourceNotFound as e:
+            return handle_error(str(e), 404)
+        problems = check_tree_columns(df, df_col_df, badflag, saved_renames)
+        if problems:
+            raise CSVValidationError(problems)
+
         # Load tree configuration
-        state.file_name = data.get("file_name")
-        state.badflag = data.get("badflag")
+        state.file_name = source_display_name(data_source)
+        state.original_data_source = state.file_name
+        state.badflag = badflag
         state.regression_flag = int(data.get("regression_flag", state.regression_flag or 0) or 0)
         state.max_depth = data.get("max_depth", 5)
         state.min_node_split = data.get("min_node_split", 500)
@@ -554,54 +668,9 @@ def importTree():
         state.criteria = data.get("criteria", "entropy")
         state.unique_var = data.get("unique_var", 0)
         state.monotonic = data.get("monotonic", 0)
-        saved_renames = data.get("column_renames") or {}
-        if not isinstance(saved_renames, dict):
-            return handle_error("'column_renames' in the JSON file must be an object of old -> new names.", 400)
-        df_col_df = pd.DataFrame(data.get("mapper"))
         state.df_col = df_to_json_safe(df_col_df)
         node_master_read = pd.DataFrame(data.get("node_master"))
-
-        df = None
-        applied_renames = {}
-        original_file_name = state.file_name
-        print(f"Attempting to load original data from: {original_file_name}")
-        if original_file_name and original_file_name.lower().endswith('.csv'):
-            try:
-                data_path = fetch_source(original_file_name, '.csv')
-                # Renames recorded in the JSON are applied first so the mapper and
-                # node rules (which use the renamed columns) line up with the data.
-                df, applied_renames = load_validated_csv(data_path, renames=saved_renames)
-            except CSVValidationError:
-                raise
-            except Exception as e:
-                print(f"Failed to load CSV data from JSON file_name: {e}")
-                print("Creating mock dataset based on column mapping to avoid file dependency issues...")
-                df_col_small = df_col_df[df_col_df['datatype'].isin(['numerical', 'categorical'])]
-                mock_data = {}
-                for _, row in df_col_small.iterrows():
-                    col_name = row['column_name']
-                    if row['datatype'] == 'numerical':
-                        mock_data[col_name] = [0.0] * 100
-                    else:
-                        mock_data[col_name] = ['category1'] * 100
-                if state.badflag not in mock_data:
-                    mock_data[state.badflag] = [0] * 100
-                df = pd.DataFrame(mock_data)
-        if df is None:
-            return handle_error("The saved tree does not reference a CSV data file in 'file_name'.", 400)
         state.column_renames = {**saved_renames, **applied_renames}
-
-        # Verify all required columns exist
-        df_col_small = df_col_df[df_col_df['datatype'].isin(['numerical', 'categorical'])]
-        missing_cols = [col for col in df_col_small.column_name if col not in df.columns]
-        if missing_cols:
-            print(f"Adding missing columns: {missing_cols}")
-            for col in missing_cols:
-                df[col] = [0.0] * len(df)
-
-        if state.badflag not in df.columns:
-            print(f"Adding missing badflag column: {state.badflag}")
-            df[state.badflag] = [0] * len(df)
 
         df_for_tree = df[df_col_small.column_name].copy()
         df_for_tree['badflag'] = encode_target(df[state.badflag], state.regression_flag)
@@ -722,9 +791,7 @@ def upload_csv():
                 return handle_error("No file provided in upload", 400)
             if not uploaded_file.filename.lower().endswith('.csv'):
                 return handle_error("Only CSV files are allowed", 400)
-            file_path = _new_upload_path(uploaded_file.filename)
-            uploaded_file.save(file_path)
-            source = file_path
+            source = uploaded_file
         else:
             data = request.get_json()
             if not data:
@@ -733,15 +800,12 @@ def upload_csv():
             if not is_valid:
                 return handle_error(error_msg, 400)
             source = data.get("file")
-            try:
-                file_path = fetch_source(source, '.csv')
-            except SourceNotFound as e:
-                return handle_error(str(e), 404)
-            except ValueError as e:
-                return handle_error(str(e), 400)
 
-        df, renames = load_validated_csv(file_path)
-        return store_uploaded_csv(sid, state, df, file_path, source, renames)
+        try:
+            df, renames = load_csv_source(source)
+        except SourceNotFound as e:
+            return handle_error(str(e), 404)
+        return store_uploaded_csv(sid, state, df, source, renames)
 
     except Exception as e:
         return handle_storage_error(e)

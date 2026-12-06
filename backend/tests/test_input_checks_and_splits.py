@@ -3,6 +3,7 @@ validation and the split logic (separate missing node, contiguous bins)."""
 
 import io
 import json
+import os
 
 import fakeredis
 import numpy as np
@@ -93,9 +94,15 @@ def test_upload_rejects_formula_cells(app_client):
     assert "row 5" in resp.get_json()["error"]
 
 
-def test_upload_filename_cannot_escape_uploads_dir():
-    path = app_module._new_upload_path("../../etc/passwd.csv")
-    assert ".." not in path.replace("\\", "/").split("/uploads/")[1]
+def test_uploaded_files_are_not_kept_on_the_server(app_client, monkeypatch):
+    client, manager, headers, tmp = app_client
+    created = []
+    real = app_module._temp_path
+    monkeypatch.setattr(app_module, "_temp_path", lambda suffix: created.append(real(suffix)) or created[-1])
+    assert _upload(client, headers, _csv("id,a,b,target", GOOD_ROWS), name="../../etc/x.csv").status_code == 200
+    assert _upload(client, headers, "a,b\n=1,2\n").status_code == 400   # rejected uploads too
+    assert len(created) == 2 and not any(os.path.exists(p) for p in created)
+    assert manager.resolve("user:checks").file_name == "x.csv"   # only the bare name is recorded
 
 
 # --------------------------------------------------------------------------- #
@@ -135,7 +142,8 @@ def test_reserved_columns_renamed_exported_and_reimported(app_client):
 
     tree_path = tmp / "tree.json"
     tree_path.write_text(json.dumps(saved))
-    resp = client.post("/api/importTree", json={"file_name": str(tree_path)}, headers=headers)
+    resp = client.post("/api/importTree", json={"file_name": str(tree_path), "data_file": str(csv_path)},
+                       headers=headers)
     assert resp.status_code == 200, resp.get_data(as_text=True)
     state = manager.resolve("user:checks")
     assert state.column_renames == {"count": "count_", "node_number": "node_number_"}
@@ -305,3 +313,107 @@ def test_new_upload_is_not_served_stale_by_another_worker(tmp_path):
     state.df_key = worker_a.set_dataframe(sid, state, "df", pd.DataFrame({"Outcome1": [1, 0]}))
     worker_a.persist(sid, state)
     assert list(worker_b.active_df(worker_b.resolve(sid)).columns) == ["Outcome1"]
+
+
+@pytest.mark.parametrize("value", [
+    "-16701 (Bharti Airtel O", "-16776  (MR Solutions)", "+91 98765 43210", "@rahul_handle",
+    "-", "- not applicable", "+ve", "\tleading tab", "-5 (refund)", "-a-b-c",
+])
+def test_ordinary_text_starting_with_sign_is_allowed(value):
+    assert validate_cell_values(pd.DataFrame({"merchant_name": ["Pune", value]})) == []
+
+
+@pytest.mark.parametrize("value", [
+    "=1+1", "  =HYPERLINK(\"http://x\")", "@SUM(A1:A9)", "+HYPERLINK(\"x\")", "-cmd(1)",
+    "-2+3+cmd|' /C calc'!A0", "+1+A1=1", "\t=SUM(A1)",
+])
+def test_real_formula_payloads_are_rejected(value):
+    problems = validate_cell_values(pd.DataFrame({"merchant_name": ["Pune", value]}))
+    assert len(problems) == 1 and "spreadsheet formula" in problems[0]
+
+
+# --------------------------------------------------------------------------- #
+# Importing a saved tree requires re-uploading its data file
+# --------------------------------------------------------------------------- #
+def _saved_tree(client, headers, header="age,city,target"):
+    rows = [f"{20 + i % 40},{'Pune' if i % 3 else 'Delhi'},{i % 2}" for i in range(60)]
+    assert _upload(client, headers, _csv(header, rows)).status_code == 200
+    assert client.post("/api/setTarget", json={"target": "target"}, headers=headers).status_code == 200
+    assert client.post("/api/defineHP", json={"max_depth": 2, "min_node_split": 10, "min_leaf_size": 5,
+                                              "max_branches": 3}, headers=headers).status_code == 200
+    assert client.post("/api/keepVar", json={"age": "numerical", "city": "categorical"}, headers=headers).status_code == 200
+    assert client.post("/api/autoTree", headers=headers).status_code == 200
+    return client.get("/api/downloadTree", headers=headers).get_json(), rows
+
+
+def _import(client, headers, tree, data_text=None):
+    files = {"file": (io.BytesIO(json.dumps(tree).encode()), "tree.json")}
+    if data_text is not None:
+        files["data"] = (io.BytesIO(data_text.encode()), "data.csv")
+    return client.post("/api/importTree", data=files, content_type="multipart/form-data", headers=headers)
+
+
+def test_import_tree_without_data_file_asks_for_it(app_client):
+    client, _m, headers, _tmp = app_client
+    tree, _rows = _saved_tree(client, headers)
+    assert tree["file_name"] == "data.csv"
+    resp = _import(client, headers, tree)
+    assert resp.status_code == 400
+    body = resp.get_json()
+    assert body["needs_data_file"] is True
+    assert body["expected_columns"] == ["age", "city", "target"]
+
+
+def test_import_tree_with_matching_data_file(app_client):
+    client, manager, headers, _tmp = app_client
+    tree, rows = _saved_tree(client, headers)
+    manager.purge("user:checks")
+    # Extra columns and a different column order are fine.
+    reordered = _csv("extra,target,city,age", [f"x,{r.split(',')[2]},{r.split(',')[1]},{r.split(',')[0]}" for r in rows])
+    resp = _import(client, headers, tree, reordered)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    state = manager.resolve("user:checks")
+    assert len(state.node_master) == len(tree["node_master"])
+    assert list(manager.active_df_for_tree(state).columns) == ["age", "city", "badflag"]
+
+
+def test_import_tree_rejects_data_with_missing_or_wrong_columns(app_client):
+    client, _m, headers, _tmp = app_client
+    tree, rows = _saved_tree(client, headers)
+    resp = _import(client, headers, tree, _csv("age,town,target", rows))
+    assert resp.status_code == 400
+    assert "missing column(s) the tree was built with: 'city'" in resp.get_json()["error"]
+
+    bad_age = _csv("age,city,target", ["abc,Pune,1"] + rows)
+    resp = _import(client, headers, tree, bad_age)
+    assert resp.status_code == 400
+    assert "Column 'age' is numerical in the tree but has non-numeric value(s)" in resp.get_json()["error"]
+
+
+def test_import_tree_reports_columns_by_their_original_names(app_client):
+    client, _m, headers, _tmp = app_client
+    rows = [f"{20 + i % 40},{i % 5},{i % 2}" for i in range(60)]
+    assert _upload(client, headers, _csv("age,count,target", rows)).status_code == 200
+    assert client.post("/api/setTarget", json={"target": "target"}, headers=headers).status_code == 200
+    assert client.post("/api/defineHP", json={"max_depth": 2, "min_node_split": 10, "min_leaf_size": 5,
+                                              "max_branches": 3}, headers=headers).status_code == 200
+    assert client.post("/api/keepVar", json={"age": "numerical", "count_": "numerical"}, headers=headers).status_code == 200
+    assert client.post("/api/autoTree", headers=headers).status_code == 200
+    tree = client.get("/api/downloadTree", headers=headers).get_json()
+
+    assert _import(client, headers, tree).get_json()["expected_columns"] == ["age", "count", "target"]
+    resp = _import(client, headers, tree, _csv("age,target", [r.rsplit(",", 2)[0] + "," + r.rsplit(",", 1)[1] for r in rows]))
+    assert "'count'" in resp.get_json()["error"]
+    assert _import(client, headers, tree, _csv("age,count,target", rows)).status_code == 200
+
+
+def test_failed_url_download_is_a_400(app_client, monkeypatch):
+    client, _m, headers, _tmp = app_client
+    def boom(url):
+        raise RuntimeError("connection refused")
+    monkeypatch.setattr(app_module, "fetch_public_url", boom)
+    for path, body in (("/api/upload", {"file": "https://example.com/d.csv"}),
+                       ("/api/importTree", {"file_name": "https://example.com/t.json"})):
+        resp = client.post(path, json=body, headers=headers)
+        assert resp.status_code == 400, resp.get_data(as_text=True)
+        assert "Failed to download file from URL" in resp.get_json()["error"]

@@ -22,12 +22,15 @@ export interface ApiError {
 export class ApiRequestError extends Error {
   status: number;
   problems: string[];
+  /** The full JSON error body (e.g. needs_data_file / expected_columns). */
+  details: Record<string, any>;
 
-  constructor(status: number, message: string, problems: string[] = []) {
+  constructor(status: number, message: string, problems: string[] = [], details: Record<string, any> = {}) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = status;
     this.problems = problems;
+    this.details = details;
   }
 }
 
@@ -35,7 +38,7 @@ const toApiError = (status: number, body: string): ApiRequestError => {
   try {
     const parsed = JSON.parse(body);
     if (parsed && typeof parsed.error === 'string') {
-      return new ApiRequestError(status, parsed.error, Array.isArray(parsed.problems) ? parsed.problems : []);
+      return new ApiRequestError(status, parsed.error, Array.isArray(parsed.problems) ? parsed.problems : [], parsed);
     }
   } catch {
     // not JSON - fall through
@@ -493,17 +496,22 @@ class ApiService {
     });
   }
 
-  async importTree(file: File | string): Promise<any> {
+  /**
+   * Import a CSV, or a saved tree JSON together with the CSV it was built on
+   * (uploaded data is not kept on the server, so it must be supplied again).
+   */
+  async importTree(file: File | string, dataFile?: File | string): Promise<any> {
     if (typeof file === 'string') {
-      // Handle URL case - send the URL as file name
+      // URL / S3 case - the data file is a URL / S3 path too
       return this.makeRequest<any>('/importTree', {
         method: 'POST',
-        body: JSON.stringify({ file_name: file }),
+        body: JSON.stringify({ file_name: file, ...(typeof dataFile === 'string' && dataFile ? { data_file: dataFile } : {}) }),
       });
     } else {
       // Handle file upload case - use FormData for multipart upload
       const formData = new FormData();
       formData.append('file', file);
+      if (dataFile instanceof File) formData.append('data', dataFile);
       
       // Get auth token for FormData requests
       const token = this.getAuthToken();

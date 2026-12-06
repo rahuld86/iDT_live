@@ -68,16 +68,28 @@ def _preview(value, limit=40):
     return text if len(text) <= limit else text[:limit] + '...'
 
 
+# A function call such as SUM( / HYPERLINK( / cmd( with no space before "(".
+_FUNCTION_CALL = re.compile(r'[A-Za-z_][\w.]*\(')
+
+
 def _looks_like_formula(text):
-    if len(text) < 2 or not text.startswith(_FORMULA_PREFIX):
+    """True only for values a spreadsheet would actually run as a formula.
+
+    Ordinary data that merely starts with - + or @ is allowed: negative amounts,
+    "-16701 (Bharti Airtel)", phone numbers like "+91 98765 43210", "@handle".
+    Rejected: anything starting with "=", "@" followed by a function call
+    ("@SUM(A1)"), and "+"/"-" values containing a function call or DDE markers
+    ("+HYPERLINK(...)", "-2+3+cmd|' /C calc'!A0").
+    """
+    stripped = text.lstrip(' \t\r\n')
+    if len(stripped) < 2 or stripped[0] not in '=+-@':
         return False
-    if text[0] in ('\t', '\r'):
+    if stripped[0] == '=':
         return True
-    try:
-        float(text)
-        return False  # "-5", "+3.2", "1e5" are plain numbers
-    except ValueError:
+    body = stripped[1:]
+    if _FUNCTION_CALL.search(body):
         return True
+    return stripped[0] in '+-' and ('|' in body or '!' in body or '=' in body)
 
 
 def read_raw_header(path):
@@ -169,7 +181,7 @@ def validate_cell_values(df):
         if text.empty:
             continue
         checks = (
-            ("spreadsheet formula (starts with = + - @, tab or carriage return)",
+            ("a spreadsheet formula (e.g. =..., @SUM(...), +HYPERLINK(...), DDE payloads)",
              text.map(_looks_like_formula)),
             ("control character(s)", text.str.contains(_CONTROL_CHARS)),
             ("HTML/script content", text.str.contains(_SCRIPT_PATTERN)),
