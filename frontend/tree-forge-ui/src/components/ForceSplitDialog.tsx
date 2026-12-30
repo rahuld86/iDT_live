@@ -1,4 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Search } from 'lucide-react';
+import { Input } from '@/components/ui/input';
 import {
   Dialog,
   DialogContent,
@@ -40,6 +42,20 @@ const ForceSplitDialog: React.FC<ForceSplitDialogProps> = ({
   const [selectedVariable, setSelectedVariable] = useState<string>('');
   const [isLoading, setIsLoading] = useState(false);
   const [isRegression, setIsRegression] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Variables whose name contains the typed text (case-insensitive); ranking is kept.
+  const filteredVariables = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return query ? variables.filter(v => v.variable.toLowerCase().includes(query)) : variables;
+  }, [variables, searchQuery]);
+
+  // Keep the selection on a visible variable, so the button acts on what the user sees.
+  useEffect(() => {
+    if (filteredVariables.length > 0 && !filteredVariables.some(v => v.variable === selectedVariable)) {
+      setSelectedVariable(filteredVariables[0].variable);
+    }
+  }, [filteredVariables]);
   const [bestSplitsDialog, setBestSplitsDialog] = useState<{
     isOpen: boolean;
     variableName: string;
@@ -60,6 +76,7 @@ const ForceSplitDialog: React.FC<ForceSplitDialogProps> = ({
   // Fetch variables when dialog opens
   useEffect(() => {
     if (isOpen && nodeNumber) {
+      setSearchQuery('');
       fetchVariables();
     }
   }, [isOpen, nodeNumber]);
@@ -224,6 +241,28 @@ const ForceSplitDialog: React.FC<ForceSplitDialogProps> = ({
                 No variables available for force split.
               </div>
             ) : (
+              <>
+              <div className="relative mb-3">
+                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  autoFocus
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && selectedVariable && filteredVariables.length > 0) {
+                      e.preventDefault();
+                      handleSubmit();
+                    }
+                  }}
+                  placeholder="Type to search variables..."
+                  className="pl-9"
+                />
+              </div>
+              {filteredVariables.length === 0 ? (
+                <div className="text-center py-8 text-muted-foreground">
+                  No variables match "{searchQuery}".
+                </div>
+              ) : (
               <div className="space-y-3 max-h-[400px] overflow-y-auto">
                 {/* Column Headers */}
                 <div className="grid grid-cols-12 gap-4 px-4 py-2 text-sm font-medium text-muted-foreground border-b">
@@ -237,7 +276,7 @@ const ForceSplitDialog: React.FC<ForceSplitDialogProps> = ({
                   onValueChange={setSelectedVariable}
                   className="space-y-2"
                 >
-                  {variables.map((variable, index) => (
+                  {filteredVariables.map((variable, index) => (
                     <Card key={variable.variable} className="cursor-pointer hover:bg-accent/50 transition-colors">
                       <CardContent className="p-4">
                         <div className="grid grid-cols-12 gap-4 items-center">
@@ -266,6 +305,8 @@ const ForceSplitDialog: React.FC<ForceSplitDialogProps> = ({
                   ))}
                 </RadioGroup>
               </div>
+              )}
+              </>
             )}
           </div>
 

@@ -16,7 +16,7 @@ import { formatContinuousBound, formatContinuousRange, formatEventRate, indexChi
 const NODE_WIDTH = 200;
 const NODE_HEIGHT = 120;
 const H_GAP = 40;          // horizontal gap between neighbouring nodes
-const LEVEL_GAP = 60;      // vertical gap between levels (expand button + connector)
+const LEVEL_GAP = 80;      // vertical gap between levels (expand button + connector)
 const LEVEL_HEIGHT = NODE_HEIGHT + LEVEL_GAP;
 const PADDING = 40;
 
@@ -457,7 +457,7 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
             const endY = child.y + svgDimensions.offsetY; // Top of child
 
             // Create stepped connection (L-shaped): below the expand button, then across, then down
-            const stepY = startY + LEVEL_GAP - 18;
+            const stepY = startY + 40;
             const pathData = `M ${startX} ${startY} L ${startX} ${stepY} L ${endX} ${stepY} L ${endX} ${endY}`;
 
                 const parentData = node.data.data;
@@ -497,6 +497,7 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
     
     const eventRate = nodeData.event_rate || 0;
     const count = nodeData.count || 0;
+    const eventCount = Math.round(Number(nodeData.events) || 0);
     // Format the value based on regression flag
     const displayValue = regressionFlag === 1 
       ? eventRate.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -513,77 +514,78 @@ const DecisionTreeRenderer: React.FC<DecisionTreeRendererProps> = ({
         onContextMenu={(e) => handleNodeRightClick(e, nodeData.node_number)}
         className="cursor-context-menu"
       >
-        {/* Keep the 200 x 120 footprint so connectors and tree layout stay unchanged. */}
+        {/* Card: 200 x 120 footprint, so connectors and the tree layout stay unchanged. */}
         <rect
-          x={x} y={y} width={200} height={120} rx={8}
-          fill="#ffffff" stroke="#cbd5e1" strokeWidth={1}
+          x={x} y={y} width={NODE_WIDTH} height={NODE_HEIGHT} rx={8}
+          fill="#ffffff" stroke="#e2e8f0" strokeWidth={1}
           className="drop-shadow-sm"
         />
 
-        {/* Small node number on the left, with an optional label on the right. */}
-        <text x={x + 12} y={y + 15} fontSize={9} fontWeight={500} fill="#94a3b8">
-          <title>{`Node ${nodeData.node_number}`}</title>
-          {`#${nodeData.node_number}`}
+        {/* Node number on the left, with an optional label on the right. */}
+        <text x={x + 14} y={y + 18} fontSize={10} fontWeight={500} fill="#94a3b8">
+          {`Node ${nodeData.node_number}`}
         </text>
         {nodeData.node_label && (
-          <text x={x + 188} y={y + 15} textAnchor="end" fontSize={10} fontWeight={600} fill="#800020">
+          <text x={x + 186} y={y + 18} textAnchor="end" fontSize={10} fontWeight={600} fill="#800020">
             <title>{nodeData.node_label}</title>
-            {truncateText(nodeData.node_label, 140, 10)}
+            {truncateText(nodeData.node_label, 120, 10)}
           </text>
         )}
 
-        {/* Prominent variable name; full variable and rule stay available in native SVG tooltips. */}
-        {nodeData.node_number === 1 ? (
-          <text x={x + 12} y={y + 38} fontSize={15} fontWeight={700} fill="#1e293b">All records</text>
-        ) : nodeData.variable && (
-          <text x={x + 12} y={y + 38} fontSize={15} fontWeight={700} fill="#1e293b">
+        {/* Variable name and the branch rule; full text stays available in native SVG tooltips. */}
+        {nodeData.variable && nodeData.node_number !== 1 && (
+          <text x={x + 14} y={y + 37} fontSize={14} fontWeight={700} fill="#1e293b">
             <title>{nodeData.variable}</title>
-            {truncateText(String(nodeData.variable), 176, 15)}
+            {truncateText(String(nodeData.variable), 172, 14)}
           </text>
         )}
         {nodeData.variable && nodeData.node_number !== 1 && (() => {
           const rule = describeBranch(nodeData);
           if (!rule) return null;
           return (
-            <text x={x + 12} y={y + 56} fontSize={10} fill="#64748b" className="cursor-help">
+            <text x={x + 14} y={y + 55} fontSize={11} fill="#334155" className="cursor-help">
               <title>{`${nodeData.variable}: ${rule}`}</title>
-              {truncateText(rule, 176, 10)}
+              {truncateText(rule, 172, 11)}
             </text>
           );
         })()}
 
-        <text x={x + 12} y={y + 79} fontSize={9} fill="#64748b">Records</text>
-        <text x={x + 188} y={y + 79} textAnchor="end" fontSize={9} fill="#64748b">
+        {/* Stats: Records | Events | Event rate (regression: Records | Average). */}
+        <text x={x + 14} y={y + 76} fontSize={9} fill="#475569">Records</text>
+        <text x={x + 14} y={y + 92} fontSize={12.5} fontWeight={700} fill="#1e293b">
+          <title>{count.toLocaleString()}</title>
+          {truncateText(count.toLocaleString(), 62, 12.5)}
+        </text>
+        {regressionFlag !== 1 && (
+          <>
+            <text x={x + 82} y={y + 76} fontSize={9} fill="#475569">Events</text>
+            <text x={x + 82} y={y + 92} fontSize={12.5} fontWeight={700} fill="#1e293b">
+              <title>{eventCount.toLocaleString()}</title>
+              {truncateText(eventCount.toLocaleString(), 52, 12.5)}
+            </text>
+          </>
+        )}
+        <text x={x + 186} y={y + 76} textAnchor="end" fontSize={9} fill="#475569">
           {displayLabel}
         </text>
-        <text x={x + 12} y={y + 97} fontSize={14} fontWeight={600} fill="#1e293b">
-          <title>{count.toLocaleString()}</title>
-          {truncateText(count.toLocaleString(), 80, 14)}
-        </text>
-        <text x={x + 188} y={y + 97} textAnchor="end" fontSize={14} fontWeight={600} fill="#1e293b">
+        <text x={x + 186} y={y + 92} textAnchor="end" fontSize={12.5} fontWeight={700} fill="#1e293b">
           <title>{displayValue}</title>
-          {truncateText(displayValue, 80, 14)}
+          {truncateText(displayValue, regressionFlag === 1 ? 100 : 52, 12.5)}
         </text>
 
-        {/* Preserve the existing color modes in an inset strip, away from text. */}
-        <rect x={x + 12} y={y + 107} width={176} height={5} rx={2.5} fill="#f1f5f9" />
+        {/* Metric bar: grey track with the configured colour mode on top. */}
+        <rect x={x + 14} y={y + 104} width={172} height={5} rx={2.5} fill="#e5e7eb" />
         {colorConfig.mode === 'split' && typeof nodeColor === 'object' ? (
-          <>
+          nodeColor.splitPercentage > 0 && (
             <rect
-              x={x + 12} y={y + 107}
-              width={(nodeColor.splitPercentage / 100) * 176} height={5}
-              fill={nodeColor.primary}
+              x={x + 14} y={y + 104}
+              width={Math.max(5, (nodeColor.splitPercentage / 100) * 172)} height={5} rx={2.5}
+              fill={nodeColor.primary === '#ffffff' ? 'hsl(0 65% 51%)' : nodeColor.primary}
             />
-            <rect
-              x={x + 12 + (nodeColor.splitPercentage / 100) * 176} y={y + 107}
-              width={176 - (nodeColor.splitPercentage / 100) * 176} height={5}
-              fill={nodeColor.secondary}
-            />
-            <rect x={x + 12} y={y + 107} width={176} height={5} rx={2.5} fill="none" stroke="#e2e8f0" strokeWidth={0.5} />
-          </>
+          )
         ) : (
           <rect
-            x={x + 12} y={y + 107} width={176} height={5} rx={2.5}
+            x={x + 14} y={y + 104} width={172} height={5} rx={2.5}
             fill={typeof nodeColor === 'string' ? nodeColor : '#ffffff'}
           />
         )}

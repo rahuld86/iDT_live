@@ -1,6 +1,7 @@
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { SearchableSelect } from "@/components/ui/searchable-select";
 import { useState, useEffect } from "react";
 import { apiService, errorMessage, type TargetInfo } from "@/services/api";
 
@@ -76,18 +77,16 @@ const TargetSelection = ({
             <Label htmlFor="target-variable" className="text-sm font-medium">
               Target Variable
             </Label>
-            <Select value={selectedTarget} onValueChange={onTargetChange}>
-              <SelectTrigger className={`w-full ${!selectedTarget ? 'border-destructive' : ''}`}>
-                <SelectValue placeholder="Select target variable" />
-              </SelectTrigger>
-              <SelectContent>
-                {columnNames.map((column) => (
-                  <SelectItem key={column} value={column}>
-                    {column}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <SearchableSelect
+              id="target-variable"
+              options={columnNames}
+              value={selectedTarget}
+              onValueChange={onTargetChange}
+              placeholder="Select target variable"
+              searchPlaceholder="Type to search variables..."
+              emptyText="No variables match"
+              className={!selectedTarget ? 'border-destructive' : ''}
+            />
             {!selectedTarget && (
               <p className="text-sm text-destructive">
                 Please select a target variable to continue
