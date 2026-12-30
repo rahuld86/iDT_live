@@ -22,7 +22,7 @@ from util import (
     SplitValidationError
 )
 from data_checks import (
-    CSVValidationError, load_validated_csv, suggest_drops, fetch_public_url
+    CSVValidationError, load_validated_csv, suggest_drops, fetch_public_url, CSV_READER_VERSION
 )
 from session import (
     SessionState, SessionStore, LocalDiskDataFrameStore, DataFrameCache,
@@ -474,9 +474,9 @@ def source_display_name(source):
     return name if is_s3_path(name) or name.startswith(('http://', 'https://')) else os.path.basename(name)
 
 
-def load_csv_source(source, renames=None):
+def load_csv_source(source, renames=None, notices=None, infer_types=True):
     with local_source(source, '.csv') as path:
-        return load_validated_csv(path, renames=renames)
+        return load_validated_csv(path, renames=renames, notices=notices, infer_types=infer_types)
 
 
 def check_tree_columns(df, mapper_df, badflag, renames):
@@ -561,7 +561,8 @@ def encode_target(target_values, regression_flag, event_value=None):
             examples = ', '.join(repr(str(v)) for v in pd.unique(target_values[bad])[:3])
             raise ValueError(f"A regression target must be numeric; found {examples}. "
                              "Choose Binary Classification for a two-valued target.")
-        return values
+        # Infinite targets would make every average infinite; leave those rows out.
+        return values.mask(np.isinf(values)) if pd.api.types.is_float_dtype(values) else values
     distinct = pd.unique(target_values.dropna())
     if len(distinct) != 2:
         shown = ', '.join(repr(str(v)) for v in distinct[:5])
@@ -584,12 +585,24 @@ def encode_target(target_values, regression_flag, event_value=None):
     return encoded.where(target_values.notna())
 
 
+def clean_numeric(series):
+    """Numeric feature ready for binning: True/False as 1/0, infinite values as missing."""
+    if pd.api.types.is_bool_dtype(series):
+        return series.astype(int)
+    if pd.api.types.is_float_dtype(series):
+        return series.mask(np.isinf(series))
+    return series
+
+
 def build_tree_frame(df, feature_columns, badflag, regression_flag, event_value):
     """Features + encoded 'badflag'; rows with a missing target are dropped.
 
     Returns ``(df_for_tree, warnings)``.
     """
     frame = df[feature_columns].copy()
+    for column in feature_columns:
+        if pd.api.types.is_float_dtype(frame[column]):
+            frame[column] = clean_numeric(frame[column])  # infinite values -> missing
     frame['badflag'] = encode_target(df[badflag], regression_flag, event_value)
     warnings = []
     missing = int(frame['badflag'].isna().sum())
@@ -602,12 +615,13 @@ def build_tree_frame(df, feature_columns, badflag, regression_flag, event_value)
         frame['badflag'] = frame['badflag'].astype(int)
     return frame, warnings
 
-def store_uploaded_csv(sid, state, df, source, renames, extra=None):
+def store_uploaded_csv(sid, state, df, source, renames, extra=None, notices=None):
     """Persist a freshly validated CSV on the session and build the upload response."""
     state.df_key = session_manager.set_dataframe(sid, state, "df", df)
     state.file_name = source_display_name(source)
     state.original_data_source = state.file_name
     state.column_renames = renames or {}
+    state.csv_reader = CSV_READER_VERSION
     session_manager.persist(sid, state)
     rows, columns = df.shape
     body = {
@@ -616,6 +630,9 @@ def store_uploaded_csv(sid, state, df, source, renames, extra=None):
         'columnsList': df.columns.tolist(),
         'sample': df.head().replace({pd.NA: None, pd.NaT: None, np.nan: None}).to_dict(orient='records'),
         'column_renames': renames or {},
+        # Automatic fixes made while reading the file (thousands separators,
+        # codes kept as text, infinite values treated as missing...).
+        'notices': notices or [],
     }
     body.update(extra or {})
     return jsonify(body)
@@ -637,6 +654,9 @@ def tree_export_payload(state, file_name):
         # Columns renamed on import because they clash with internal names
         # (e.g. "count" -> "count_"). Re-applied when this JSON is imported.
         'column_renames': state.column_renames or {},
+        # CSV reader the data was loaded with (data_checks.CSV_READER_VERSION);
+        # 1 = plain pandas typing, used again when this tree is re-imported.
+        'csv_reader': state.csv_reader or 1,
         'mapper': df_to_json_safe(pd.DataFrame(state.df_col)),
         'node_master': df_to_json_safe(pd.DataFrame(state.node_master)),
     }
@@ -818,9 +838,10 @@ def importTree():
             if file.filename == '':
                 return handle_error("No file selected", 400)
             if file.filename.lower().endswith('.csv'):
-                df, renames = load_csv_source(file)
+                notices = []
+                df, renames = load_csv_source(file, notices=notices)
                 return store_uploaded_csv(sid, state, df, file, renames,
-                                          extra={"is_csv_import": True})
+                                          extra={"is_csv_import": True}, notices=notices)
             try:
                 data = json.loads(file.read().decode('utf-8-sig'))
             except (UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -842,9 +863,10 @@ def importTree():
             data_source = data.get("data_file") or None
             try:
                 if file_name.lower().endswith('.csv'):
-                    df, renames = load_csv_source(file_name)
+                    notices = []
+                    df, renames = load_csv_source(file_name, notices=notices)
                     return store_uploaded_csv(sid, state, df, file_name, renames,
-                                              extra={"is_csv_import": True})
+                                              extra={"is_csv_import": True}, notices=notices)
                 with local_source(file_name, '.json') as path:
                     with open(path, "r", encoding="utf-8-sig") as f:
                         data = json.load(f)
@@ -875,7 +897,11 @@ def importTree():
         # Renames recorded in the JSON are applied first so the mapper and node
         # rules (which use the renamed columns) line up with the data.
         try:
-            df, applied_renames = load_csv_source(data_source, renames=saved_renames)
+            # Trees saved before the current CSV reader keep the old typing so their
+            # category values and bounds still match the data.
+            reader_version = data.get("csv_reader")
+            infer_types = isinstance(reader_version, int) and reader_version >= CSV_READER_VERSION
+            df, applied_renames = load_csv_source(data_source, renames=saved_renames, infer_types=infer_types)
         except SourceNotFound as e:
             return handle_error(str(e), 404)
         problems = check_tree_columns(df, df_col_df, badflag, saved_renames)
@@ -898,6 +924,7 @@ def importTree():
         state.df_col = df_to_json_safe(df_col_df)
         node_master_read = pd.DataFrame(data.get("node_master"))
         state.column_renames = {**saved_renames, **applied_renames}
+        state.csv_reader = CSV_READER_VERSION if infer_types else 1
 
         df_for_tree, import_warnings = build_tree_frame(
             df, list(df_col_small.column_name), state.badflag, state.regression_flag, state.event_value)
@@ -1029,11 +1056,12 @@ def upload_csv():
                 return handle_error(error_msg, 400)
             source = data.get("file")
 
+        notices = []
         try:
-            df, renames = load_csv_source(source)
+            df, renames = load_csv_source(source, notices=notices)
         except SourceNotFound as e:
             return handle_error(str(e), 404)
-        return store_uploaded_csv(sid, state, df, source, renames)
+        return store_uploaded_csv(sid, state, df, source, renames, notices=notices)
 
     except Exception as e:
         return handle_storage_error(e)
@@ -1210,6 +1238,7 @@ def keepVar():
                         f"Variable '{column}' is set to numerical but has non-numeric values "
                         f"(e.g. {bad.astype(str).head(3).tolist()}). Set it to categorical instead.", 400)
                 df_for_tree[column] = converted
+            df_for_tree[column] = clean_numeric(df_for_tree[column])
 
         # Target as 0/1 (or numeric); rows without a target are left out.
         df_for_tree['badflag'] = encode_target(df[state.badflag], state.regression_flag, state.event_value)
@@ -1970,8 +1999,10 @@ def getTreeData():
         if state.node_master is None:
             return handle_error("No tree data available. Please build a tree first.", 400)
 
-        # state.node_master is already a JSON-safe list of records.
-        return jsonify({"node_master": state.node_master})
+        # state.node_master is already a JSON-safe list of records. The renames
+        # let code exports use the original column names.
+        return jsonify({"node_master": state.node_master,
+                        "column_renames": state.column_renames or {}})
     
     except Exception as e:
         return handle_storage_error(e)

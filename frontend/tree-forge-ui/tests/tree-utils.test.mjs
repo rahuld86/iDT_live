@@ -55,18 +55,24 @@ test('Unicode truncation preserves complete code points', () => {
   assert.equal(truncateText('😀😀😀', 24, 12), '😀…');
 });
 
-test('continuous bounds preserve significant decimal places for small values', () => {
+test('continuous bounds show the exact cut point', () => {
   assert.equal(formatContinuousBound(11), '11');
-  assert.equal(formatContinuousBound(8.7324), '8.7');
-  assert.equal(formatContinuousBound(0.354633), '0.35');
-  assert.equal(formatContinuousBound(0.0354633), '0.035');
-  assert.equal(formatContinuousBound(0.0304633), '0.030');
-  assert.equal(formatContinuousBound(-0.001), '-0.0010');
+  assert.equal(formatContinuousBound(45.5), '45.5');
+  assert.equal(formatContinuousBound(10.4), '10.4');
+  assert.equal(formatContinuousBound(8.7324), '8.7324');
+  assert.equal(formatContinuousBound(0.0304633), '0.0304633');
+  assert.equal(formatContinuousBound(-0.001), '-0.001');
+  assert.equal(formatContinuousBound(0.1 + 0.2), '0.3');
+  assert.equal(formatContinuousBound(164581), '164581');
+  assert.equal(formatContinuousBound(1.39e-9), '1.39e-9');
+  assert.equal(formatContinuousBound(2e21), '2e+21');
+  assert.equal(formatContinuousBound(0), '0');
+  assert.equal(formatContinuousBound('12.5'), '12.5');
   assert.equal(formatContinuousBound('Parent'), null);
 });
 
 test('continuous range requires both numeric bounds', () => {
-  assert.equal(formatContinuousRange(0.0304633, 8.7324), '[0.030, 8.7]');
+  assert.equal(formatContinuousRange(0.0304633, 8.7324), '[0.0304633, 8.7324]');
   assert.equal(formatContinuousRange(null, 8.7324), null);
 });
 

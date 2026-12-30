@@ -23,6 +23,7 @@ import re
 import socket
 from urllib.parse import urlparse
 
+import numpy as np
 import pandas as pd
 
 # Columns that the tree code adds to (or expects in) its working DataFrames.
@@ -225,19 +226,145 @@ def sanitize_column_names(columns, renames=None):
     return result, applied
 
 
-def load_validated_csv(path, renames=None):
-    """Validate ``path`` and return ``(df, applied_renames)`` or raise CSVValidationError."""
+# Version of the CSV reader recorded with saved trees. Trees saved before it
+# existed were built with plain ``pd.read_csv`` and are re-imported that way, so
+# their category values and bounds still match the data.
+CSV_READER_VERSION = 2
+
+# Cells read as missing in a numeric column (pandas' default NA spellings).
+NA_TOKENS = frozenset({
+    '', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan', '1.#IND',
+    '1.#QNAN', '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None', 'n/a', 'nan', 'null',
+})
+_LEADING_ZERO = re.compile(r'^[+-]?0\d')
+# 1,234 / 1,234,567.5 / Indian grouping 1,99,999 ; not "12,34" or "1,2".
+_GROUPED_NUMBER = re.compile(r'^[+-]?\d{1,3}(?:,\d{2})*(?:,\d{3})+(?:\.\d+)?$')
+MAX_LINE_EXAMPLES = 10
+
+
+def check_row_shapes(path, header):
+    """Return ``(width, problems)``: the number of real columns and any ragged rows.
+
+    pandas does not reject a data row with an extra field when it is the first
+    row (it silently turns the first column into the row index and shifts every
+    column left), and fills short rows with blanks. Both misalign values with
+    their column names, so every row must have exactly one field per column.
+    Trailing empty fields (a comma at the end of every line, typical of Excel
+    exports) are allowed and dropped together with their blank header names.
+    """
+    width = len(header)
+    while width > 0 and not header[width - 1].strip():
+        width -= 1
+    extra, short = [], []
+    csv.field_size_limit(2 ** 31 - 1)
+    with open(path, 'r', encoding='utf-8-sig', newline='') as handle:
+        reader = csv.reader(handle)
+        try:
+            next(reader)
+            for row in reader:
+                if not row or all(not field.strip() for field in row):
+                    continue  # blank line
+                if len(row) > width and any(field.strip() for field in row[width:]):
+                    extra.append((reader.line_num, len(row)))
+                elif len(row) < width:
+                    short.append((reader.line_num, len(row)))
+        except csv.Error as exc:
+            return width, [f"The file could not be parsed as CSV near line {reader.line_num}: {exc}"]
+    problems = []
+    for rows, what, hint in (
+        (extra, "more", "A value probably contains a comma but is not wrapped in double quotes "
+                        '(write "Mumbai, MH", not Mumbai, MH).'),
+        (short, "fewer", "A value may be missing its separator, or contain an unclosed double quote."),
+    ):
+        if rows:
+            shown = ', '.join(f"line {line} ({count} fields)" for line, count in rows[:MAX_LINE_EXAMPLES])
+            more = f" (+{len(rows) - MAX_LINE_EXAMPLES} more)" if len(rows) > MAX_LINE_EXAMPLES else ""
+            problems.append(f"{len(rows)} row(s) have {what} values than the {width} column names: "
+                            f"{shown}{more}. {hint}")
+    return width, problems
+
+
+def infer_column(series):
+    """Type one column read as text. Returns ``(column, note or None)``.
+
+    * Numbers (including 1e10, inf, and thousands separators such as 1,234 or
+      1,99,999) become a numeric column; NA spellings (NA, null, N/A...) and
+      blanks in it become missing. Infinite values become missing.
+    * A number-like column with leading zeros (ZIP / branch codes such as 00123)
+      stays text, so 00123, 0123 and 123 remain different values.
+    * Anything else stays text, exactly as written; only blank cells are missing,
+      so a real value such as "NA" (North America) is kept.
+    """
+    name = series.name
+    blank = (series == '') | series.str.isspace() | series.isna()
+    text = series.mask(blank)
+    # Cheap rejection of ordinary text columns from a sample before converting everything.
+    sample = text.dropna().iloc[:500].str.strip()
+    missed = sample[pd.to_numeric(sample, errors='coerce').isna()]
+    if not (missed.isin(NA_TOKENS) | missed.str.match(_GROUPED_NUMBER)).all():
+        return text, None
+
+    numbers = pd.to_numeric(series, errors='coerce')
+    failed = series[numbers.isna()].str.strip()
+    failed = failed[~failed.isin(NA_TOKENS)]  # blanks and NA spellings are missing
+    note = None
+    if not failed.empty:
+        grouped = failed.str.match(_GROUPED_NUMBER)
+        if not grouped.all():
+            return text, None
+        numbers = pd.to_numeric(series.str.replace(',', '', regex=False), errors='coerce')
+        note = f"'{name}': thousands separators removed (e.g. '{failed.iloc[0]}' read as a number)."
+    if numbers.isna().all():
+        return pd.Series(np.nan, index=series.index, name=name, dtype=float), None
+    leading_zero = series.str.match(_LEADING_ZERO) & numbers.notna()
+    if leading_zero.any():
+        example = series[leading_zero].iloc[0].strip()
+        return text, (f"'{name}': kept as text because values have leading zeros "
+                      f"(e.g. '{example}'), so codes stay distinct.")
+    column = numbers.rename(name)
+    if pd.api.types.is_float_dtype(column):
+        infinite = np.isinf(column)
+        if infinite.any():
+            column = column.mask(infinite)
+            inf_note = f"'{name}': {int(infinite.sum())} infinite value(s) treated as missing."
+            note = f"{note} {inf_note}" if note else inf_note
+    return column, note
+
+
+def load_validated_csv(path, renames=None, notices=None, infer_types=True):
+    """Validate ``path`` and return ``(df, applied_renames)`` or raise CSVValidationError.
+
+    ``notices`` (a list) receives human-readable notes about automatic fixes.
+    ``infer_types=False`` reads with plain pandas typing, for trees saved before
+    CSV_READER_VERSION 2.
+    """
     header = read_raw_header(path)
-    problems = validate_csv_header(header)
+    width, problems = check_row_shapes(path, header)
+    trailing = len(header) - width
+    header = header[:width]
+    problems = validate_csv_header(header) + problems
     if problems:
         raise CSVValidationError(problems)
 
+    read_options = dict(encoding='utf-8-sig', index_col=False, usecols=list(range(width)))
+    if infer_types:
+        read_options.update(dtype=str, keep_default_na=False, na_values=[])
     try:
-        df = pd.read_csv(path, encoding='utf-8-sig')
-    except Exception as exc:  # pandas parser errors: ragged rows, bad quoting...
+        df = pd.read_csv(path, **read_options)
+    except Exception as exc:  # pandas parser errors: bad quoting...
         raise CSVValidationError([f"The file could not be parsed as CSV: {exc}"])
     if df.shape[0] == 0:
         raise CSVValidationError(["The file has a header row but no data rows."])
+
+    if infer_types:
+        columns = {}
+        for column in df.columns:
+            columns[column], note = infer_column(df[column])
+            if note and notices is not None:
+                notices.append(note)
+        df = pd.DataFrame(columns, index=df.index)
+    if notices is not None and trailing:
+        notices.append(f"{trailing} empty trailing column(s) (a comma at the end of each line) ignored.")
 
     problems = validate_cell_values(df)
     if problems:

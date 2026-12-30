@@ -352,3 +352,78 @@ def test_get_import_diagnostics_after_import_returns_info(app_client):
     assert diag["dataset_info"]["columns"] == 3
     assert "hyperparameters" in diag
     assert "columns_info" in diag and len(diag["columns_info"]) == 3
+
+
+# --------------------------------------------------------------------------- #
+# CSV reader v2 end to end: codes with leading zeros, "NA" categories,
+# thousands separators, inf and a reserved column name.
+# --------------------------------------------------------------------------- #
+def _messy_csv(n=40):
+    rows = ["zip,region,amount,count,target,"]  # trailing comma on every line
+    for i in range(n):
+        zip_code = ["00123", "0123", "123"][i % 3]
+        region = ["NA", "EU"][i % 2]
+        amount = '"1,250"' if i % 7 == 0 else ("inf" if i % 11 == 0 else str(100 + i))
+        target = "Yes" if i < n // 2 else "No"
+        rows.append(f"{zip_code},{region},{amount},{i % 5},{target},")
+    return "\n".join(rows) + "\n"
+
+
+def test_messy_csv_builds_exports_and_reimports(app_client):
+    test_client, manager, auth_headers, tmp_path = app_client
+    csv_text = _messy_csv()
+    resp = _upload_csv(test_client, auth_headers, csv_text)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert body["columnsList"] == ["zip", "region", "amount", "count_", "target"]
+    notices = " ".join(body["notices"])
+    assert "leading zeros" in notices and "thousands" in notices and "infinite" in notices
+
+    state = manager.resolve(TEST_SID)
+    df = manager.active_df(state)
+    assert set(df["zip"]) == {"00123", "0123", "123"}
+    assert set(df["region"]) == {"NA", "EU"}
+    assert df["amount"].iloc[0] == 1250
+
+    for path, payload in [
+        ("/api/setTarget", {"target": "target", "regression_flag": 0, "event_value": "Yes"}),
+        ("/api/defineHP", {"max_depth": 2, "min_node_split": 10, "min_leaf_size": 3, "max_branches": 3,
+                           "criteria": "entropy", "unique_var": 0, "monotonic": 0}),
+        ("/api/keepVar", {"zip": "categorical", "region": "categorical", "amount": "numerical", "count_": "numerical"}),
+        ("/api/autoTree", None),
+    ]:
+        resp = test_client.post(path, json=payload, headers=auth_headers) if payload else \
+            test_client.post(path, headers=auth_headers)
+        assert resp.status_code == 200, (path, resp.get_data(as_text=True))
+
+    tree = test_client.get("/api/getTreeData", headers=auth_headers).get_json()
+    assert tree["column_renames"] == {"count": "count_"}
+
+    config = test_client.get("/api/exportTree", headers=auth_headers).get_json()
+    assert config["csv_reader"] == 2
+    csv_path = tmp_path / "messy.csv"
+    csv_path.write_text(csv_text, encoding="utf-8")
+    config_path = tmp_path / "messy_tree.json"
+    config_path.write_text(json.dumps(config))
+    manager.purge(TEST_SID)
+    resp = test_client.post("/api/importTree", json={"file_name": str(config_path), "data_file": str(csv_path)},
+                            headers=auth_headers)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert manager.resolve(TEST_SID).csv_reader == 2
+
+
+def test_tree_saved_without_reader_version_reimports_with_old_typing(app_client):
+    test_client, manager, auth_headers, tmp_path = app_client
+    _build_tree(test_client, auth_headers)
+    config = test_client.get("/api/exportTree", headers=auth_headers).get_json()
+    config.pop("csv_reader")  # as written by earlier versions
+    csv_path = tmp_path / "data.csv"
+    csv_path.write_text(CSV_CONTENT)
+    config_path = tmp_path / "old_tree.json"
+    config_path.write_text(json.dumps(config))
+    manager.purge(TEST_SID)
+    resp = test_client.post("/api/importTree", json={"file_name": str(config_path), "data_file": str(csv_path)},
+                            headers=auth_headers)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert manager.resolve(TEST_SID).csv_reader == 1
+    assert test_client.get("/api/exportTree", headers=auth_headers).get_json()["csv_reader"] == 1

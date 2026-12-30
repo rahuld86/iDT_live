@@ -67,6 +67,8 @@ const TreeVisualization = () => {
     monotonicSplits: "0"
   });
   const [nodeMaster, setNodeMaster] = useState<NodeMasterData[]>([]);
+  // original -> renamed column names (reserved names such as "count" -> "count_").
+  const [columnRenames, setColumnRenames] = useState<Record<string, string>>({});
   const [isLoading, setIsLoading] = useState(true);
   const [expandedNodes, setExpandedNodes] = useState<Set<number>>(new Set([1])); // Root node expanded by default
   const [regressionFlag, setRegressionFlag] = useState<number>(0); // 0 = Binary Classification, 1 = Regression
@@ -108,7 +110,7 @@ const TreeVisualization = () => {
   };
 
   const executeExportPython = async (method: ExportMethod, s3Path?: string) => {
-    const pythonCode = generatePythonCode(nodeMaster);
+    const pythonCode = generatePythonCode(nodeMaster, columnRenames);
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const filename = `decision_tree_predictor_${timestamp}.py`;
     
@@ -145,7 +147,7 @@ const TreeVisualization = () => {
   };
 
   const executeExportSQL = async (method: ExportMethod, s3Path?: string) => {
-    const sqlCode = generateSQLCode(nodeMaster);
+    const sqlCode = generateSQLCode(nodeMaster, columnRenames);
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const filename = `decision_tree_predictor_${timestamp}.sql`;
     
@@ -277,6 +279,7 @@ const TreeVisualization = () => {
       setIsLoading(true);
       const response = await apiService.getTreeData();
       setNodeMaster(response.node_master);
+      setColumnRenames(response.column_renames || {});
 
       // New nodes start expanded; nodes the user collapsed stay collapsed.
       const allNodeNumbers: number[] = response.node_master.map(node => node.node_number);
@@ -327,6 +330,10 @@ const TreeVisualization = () => {
       // Use imported data directly
       setNodeMaster(importedData);
       setIsLoading(false);
+      // Renames are needed for code exports (original column names).
+      apiService.getTreeData()
+        .then(response => setColumnRenames(response.column_renames || {}))
+        .catch(() => { /* exports fall back to the names used in the tree */ });
 
       // Expand all nodes by default to show the complete tree
       const allNodeNumbers = importedData.map((node: NodeMasterData) => node.node_number);

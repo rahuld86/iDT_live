@@ -49,11 +49,15 @@ const Dashboard = () => {
         });
         
         const renames = Object.entries(response.column_renames || {});
+        const notices: string[] = response.notices || [];
+        const parts = [
+          ...(renames.length > 0 ? [`Renamed columns that clash with internal names: ${renames.map(([a, b]) => `"${a}" → "${b}"`).join(', ')}.`] : []),
+          ...notices,
+        ];
         toast({
           title: "Success",
-          description: renames.length > 0
-            ? `CSV data imported. Renamed columns that clash with internal names: ${renames.map(([a, b]) => `"${a}" → "${b}"`).join(', ')}.`
-            : "CSV data imported successfully!",
+          description: parts.length > 0 ? `CSV data imported. ${parts.join(' ')}` : "CSV data imported successfully!",
+          duration: parts.length > 0 ? 15000 : undefined,
         });
       } else {
         // For JSON files, navigate directly to tree visualization

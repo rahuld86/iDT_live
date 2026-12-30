@@ -179,6 +179,9 @@ def init_setup(input_path, event_flag, max_depth, min_node_split, min_leaf_size,
     return X_col, node_master_fn, node_datasets_fn
 
 def classify_dtype(dtype):
+    # True/False columns are two categories; the numeric binning cannot hold NaN in them.
+    if pd.api.types.is_bool_dtype(dtype):
+        return 'categorical'
     if pd.api.types.is_numeric_dtype(dtype):
         return 'numerical'
     elif pd.api.types.is_datetime64_any_dtype(dtype):

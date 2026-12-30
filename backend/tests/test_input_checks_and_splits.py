@@ -436,3 +436,91 @@ def test_pure_node_becomes_leaf_instead_of_dividing_by_zero():
     node_master, _ = util.build_tree(df, "badflag", 4, 50, 20, 4, mapper, 0, 0, 0)
     pure = node_master[(node_master["events"] == 0)]
     assert not pure.empty and (pure["leaf_flag"] == 1).all()
+
+
+# ---------------------------------------------------------------- CSV reading v2
+from data_checks import load_validated_csv  # noqa: E402
+
+
+def _load(tmp_path, text, **kwargs):
+    path = tmp_path / "data.csv"
+    path.write_text(text, encoding="utf-8", newline="")
+    notices = []
+    df, renames = load_validated_csv(str(path), notices=notices, **kwargs)
+    return df, renames, notices
+
+
+def test_unquoted_comma_in_first_row_is_rejected_not_shifted(tmp_path):
+    with pytest.raises(CSVValidationError) as exc:
+        _load(tmp_path, "city,y\nMumbai, MH,0\nPune,1\n")
+    assert "line 2 (3 fields)" in exc.value.message
+    assert "double quotes" in exc.value.message
+
+
+def test_short_rows_are_rejected(tmp_path):
+    with pytest.raises(CSVValidationError) as exc:
+        _load(tmp_path, "a,b,y\n1,2,0\n3,1\n")
+    assert "fewer values" in exc.value.message and "line 3" in exc.value.message
+
+
+def test_trailing_comma_on_every_line_is_dropped(tmp_path):
+    df, _, notices = _load(tmp_path, "a,y,\n1,0,\n2,1,\n")
+    assert list(df.columns) == ["a", "y"]
+    assert df["y"].tolist() == [0, 1]
+    assert any("trailing" in n for n in notices)
+
+
+def test_quoted_commas_and_blank_lines_are_fine(tmp_path):
+    df, _, _ = _load(tmp_path, 'city,y\n"Mumbai, MH",0\n\n"Pune",1\n')
+    assert df["city"].tolist() == ["Mumbai, MH", "Pune"]
+
+
+def test_leading_zero_codes_stay_text(tmp_path):
+    df, _, notices = _load(tmp_path, "zip,y\n00123,0\n0123,1\n123,0\n")
+    assert df["zip"].tolist() == ["00123", "0123", "123"]
+    assert any("leading zeros" in n for n in notices)
+
+
+def test_na_text_is_kept_in_text_columns_but_missing_in_numeric(tmp_path):
+    df, _, _ = _load(tmp_path, "region,amt,y\nNA,NA,0\nEU,5,1\n,null,0\n")
+    assert df["region"].iloc[0] == "NA" and pd.isna(df["region"].iloc[2])
+    assert pd.api.types.is_numeric_dtype(df["amt"])
+    assert pd.isna(df["amt"].iloc[0]) and df["amt"].iloc[1] == 5 and pd.isna(df["amt"].iloc[2])
+
+
+def test_thousands_separators_are_read_as_numbers(tmp_path):
+    df, _, notices = _load(tmp_path, 'amt,y\n"1,234",0\n"1,99,999",1\n12.5,0\n')
+    assert df["amt"].tolist() == [1234, 199999, 12.5]
+    assert any("thousands" in n for n in notices)
+
+
+def test_comma_lists_are_not_mistaken_for_numbers(tmp_path):
+    df, _, _ = _load(tmp_path, 'v,y\n"12,34",0\n"1,2",1\n')
+    assert df["v"].tolist() == ["12,34", "1,2"]
+
+
+def test_scientific_notation_and_infinity(tmp_path):
+    df, _, notices = _load(tmp_path, "v,y\n1.5e10,0\n2E-7,1\ninf,0\n-inf,1\n")
+    assert df["v"].iloc[0] == 1.5e10 and df["v"].iloc[1] == 2e-7
+    assert df["v"].iloc[2:].isna().all()
+    assert any("infinite" in n for n in notices)
+
+
+def test_true_false_stays_categorical(tmp_path):
+    df, _, _ = _load(tmp_path, "flag,y\nTrue,0\nFalse,1\n")
+    assert util.classify_dtype(df["flag"].dtype) == "categorical"
+    assert util.classify_dtype(pd.Series([True, False]).dtype) == "categorical"
+
+
+def test_legacy_reader_keeps_old_typing(tmp_path):
+    df, _, _ = _load(tmp_path, "zip,y\n00123,0\n0123,1\n", infer_types=False)
+    assert df["zip"].tolist() == [123, 123]
+
+
+def test_numeric_with_inf_builds_a_tree():
+    rng = np.random.default_rng(0)
+    x = np.where(rng.random(2000) < 0.05, np.inf, rng.normal(size=2000))
+    df = pd.DataFrame({"x": app_module.clean_numeric(pd.Series(x)), "badflag": rng.integers(0, 2, 2000)})
+    mapper = pd.DataFrame({"column_name": ["x"], "datatype": ["numerical"]})
+    node_master, _ = util.build_tree(df, "badflag", 2, 50, 20, 4, mapper, 0, 0, 0)
+    assert len(node_master) > 1

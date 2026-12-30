@@ -7,7 +7,7 @@ const source = readFileSync(new URL('../src/lib/code-export.ts', import.meta.url
 const compiled = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext },
 }).outputText;
-const { generatePythonCode, generateSQLCode, branchConditions, pythonCondition, sqlCondition } = await import(
+const { generatePythonCode, generateSQLCode, branchConditions, pythonCondition, sqlCondition, withOriginalNames } = await import(
   `data:text/javascript;base64,${Buffer.from(compiled).toString('base64')}`
 );
 
@@ -56,4 +56,19 @@ test('SQL uses nested CASE ... END and SQL quoting', () => {
   assert.equal((sql.match(/CASE/g) || []).length, (sql.match(/\bEND\b/g) || []).length);
   assert.equal((sql.match(/SELECT/g) || []).length, 1);
   assert.equal(sqlCondition({ kind: 'range', variable: 'a"b', lower: 1, upper: 2, missing: false }), '("a""b" > 1 AND "a""b" <= 2)');
+});
+
+test('exported code uses original names for columns renamed on import', () => {
+  const nodes = [
+    { node_number: 1, parent_node: 0, variable: 'Parent', lower_bound: 'Parent', upper_bound: 'Parent', list_values: 'Parent', missing: 0 },
+    { node_number: 2, parent_node: 1, variable: 'count_', lower_bound: -1, upper_bound: 5, list_values: '(-1, 5]', missing: 0 },
+    { node_number: 3, parent_node: 1, variable: 'count_', lower_bound: 5, upper_bound: 9, list_values: '(5, 9]', missing: 0 },
+  ];
+  const renames = { count: 'count_' };
+  const python = generatePythonCode(nodes, renames);
+  const sql = generateSQLCode(nodes, renames);
+  assert.ok(python.includes('row["count"] <= 5') && !python.includes('count_'));
+  assert.ok(sql.includes('"count" <= 5') && !sql.includes('count_'));
+  assert.equal(withOriginalNames(nodes, {}), nodes);
+  assert.equal(nodes[1].variable, 'count_'); // input not mutated
 });

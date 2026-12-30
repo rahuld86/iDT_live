@@ -58,6 +58,8 @@ export const errorMessage = (error: unknown, fallback = 'Something went wrong. P
 
 export interface UploadResponseWithRenames extends UploadResponse {
   column_renames?: Record<string, string>;
+  /** Automatic fixes made while reading the file (e.g. thousands separators removed). */
+  notices?: string[];
 }
 
 export interface TargetInfo {
@@ -288,8 +290,8 @@ class ApiService {
     });
   }
 
-  async getTreeData(): Promise<{ node_master: any }> {
-    return this.makeRequest<{ node_master: any }>('/getTreeData', {
+  async getTreeData(): Promise<{ node_master: any; column_renames?: Record<string, string> }> {
+    return this.makeRequest<{ node_master: any; column_renames?: Record<string, string> }>('/getTreeData', {
       method: 'GET',
     });
   }

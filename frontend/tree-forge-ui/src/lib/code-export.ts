@@ -63,6 +63,16 @@ export const branchConditions = (children: ExportNode[]): Condition[] => {
   });
 };
 
+/** Column renames are stored original -> renamed ("count" -> "count_"); exported
+ *  code must use the original names, which is what production data contains. */
+export const withOriginalNames = (nodes: ExportNode[], renames?: Record<string, string>): ExportNode[] => {
+  const originalOf = new Map(Object.entries(renames ?? {}).map(([original, renamed]) => [renamed, original]));
+  if (originalOf.size === 0) return nodes;
+  return nodes.map(node => (originalOf.has(String(node.variable))
+    ? { ...node, variable: originalOf.get(String(node.variable)) as string }
+    : node));
+};
+
 const num = (n: number) => (Number.isFinite(n) ? String(n) : n > 0 ? 'float("inf")' : 'float("-inf")');
 
 // ---------------------------------------------------------------- Python
@@ -83,8 +93,9 @@ export const pythonCondition = (c: Condition): string => {
   return c.missing ? `(${base}) or pd.isna(${x})` : base;
 };
 
-export const generatePythonCode = (nodes: ExportNode[]): string => {
-  if (nodes.length === 0) return '';
+export const generatePythonCode = (treeNodes: ExportNode[], renames?: Record<string, string>): string => {
+  if (treeNodes.length === 0) return '';
+  const nodes = withOriginalNames(treeNodes, renames);
   const children = childrenOf(nodes);
   const variables = [...new Set(nodes.filter(n => n.variable && n.variable !== 'Parent').map(n => String(n.variable)))];
 
@@ -139,8 +150,9 @@ export const sqlCondition = (c: Condition): string => {
   return c.missing ? `(${base} OR ${x} IS NULL)` : `(${base})`;
 };
 
-export const generateSQLCode = (nodes: ExportNode[]): string => {
-  if (nodes.length === 0) return '';
+export const generateSQLCode = (treeNodes: ExportNode[], renames?: Record<string, string>): string => {
+  if (treeNodes.length === 0) return '';
+  const nodes = withOriginalNames(treeNodes, renames);
   const children = childrenOf(nodes);
   const variables = [...new Set(nodes.filter(n => n.variable && n.variable !== 'Parent').map(n => String(n.variable)))];
 

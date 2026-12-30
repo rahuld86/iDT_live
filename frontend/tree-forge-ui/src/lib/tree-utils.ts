@@ -29,25 +29,18 @@ export const truncateText = (text: string, maxWidth: number, fontSize: number) =
 };
 
 /**
- * Format a continuous-variable bound without hiding meaningful small values.
- * Values below one retain the first significant decimal and one decimal after it.
+ * Format a continuous-variable bound exactly as the split uses it, so the label
+ * never disagrees with which records are in the node (45.5 stays "45.5", not "46").
+ * Only floating-point noise is removed (0.30000000000000004 -> "0.3"); very large
+ * or very small values use exponent notation (1e+21, 1e-7).
  */
 export const formatContinuousBound = (value: unknown): string | null => {
   if (value === null || value === undefined || value === '') return null;
 
   const numericValue = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(numericValue)) return null;
-
-  const absoluteValue = Math.abs(numericValue);
-  if (absoluteValue === 0) return '0.00';
-  if (absoluteValue > 10) return numericValue.toFixed(0);
-  if (absoluteValue >= 1) return numericValue.toFixed(1);
-
-  const decimalPlaces = Math.min(
-    100,
-    Math.max(2, 1 - Math.floor(Math.log10(absoluteValue))),
-  );
-  return numericValue.toFixed(decimalPlaces);
+  if (numericValue === 0) return '0';
+  return String(Number(numericValue.toPrecision(15)));
 };
 
 /** Return an interval label only when both continuous bounds are usable. */

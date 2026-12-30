@@ -142,12 +142,17 @@ const CreateTree = () => {
       setUploadedData(transformedData);
 
       const renames = Object.entries(data.column_renames || {});
+      const notices = data.notices || [];
+      const details = [
+        ...(renames.length > 0 ? [`These columns clash with names used internally and were renamed:\n${renames.map(([from, to]) => `  "${from}" → "${to}"`).join("\n")}\nThe rename is saved with the tree and re-applied on import; exported code uses the original names.`] : []),
+        ...(notices.length > 0 ? [`Adjusted while reading the file:\n${notices.map(n => `  • ${n}`).join("\n")}`] : []),
+      ];
       toast({
         title: "Import Successful",
-        description: renames.length > 0
-          ? <MultilineMessage text={`Data imported from ${selectedFile ? selectedFile.name : "URL"}.\nThese columns clash with names used internally and were renamed:\n${renames.map(([from, to]) => `  "${from}" → "${to}"`).join("\n")}\nThe rename is saved with the tree and re-applied on import.`} />
+        description: details.length > 0
+          ? <MultilineMessage text={`Data imported from ${selectedFile ? selectedFile.name : "URL"}.\n${details.join("\n")}`} />
           : `Data imported from ${selectedFile ? selectedFile.name : "URL"}.`,
-        duration: renames.length > 0 ? 12000 : undefined,
+        duration: details.length > 0 ? 15000 : undefined,
       });
       
       // Move to preview step
